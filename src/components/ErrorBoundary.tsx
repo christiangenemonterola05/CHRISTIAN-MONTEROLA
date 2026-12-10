@@ -18,7 +18,7 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return {
       hasError: true,
-      message: error.message || 'An unexpected error occurred in LedgerTerminal.',
+      message: error.message || 'An unexpected error occurred in GitBooks.',
     };
   }
 

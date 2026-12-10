@@ -82,7 +82,7 @@ export function downloadHtmlStatementReport(
 </head>
 <body style="font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:40px auto;padding:0 24px;color:#0f172a;">
   <header style="margin-bottom:28px;border-bottom:2px solid #0f172a;padding-bottom:12px;">
-    <div style="font-size:12px;color:#475569;margin-bottom:4px;">LedgerTerminal Financial Report</div>
+    <div style="font-size:12px;color:#475569;margin-bottom:4px;">GitBooks Financial Report</div>
     <h1 style="margin:0;font-size:22px;">${escapeHtml(title)}</h1>
     <p style="margin:4px 0 0;font-size:13px;color:#475569;">${escapeHtml(subtitle)}</p>
   </header>

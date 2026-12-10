@@ -194,7 +194,7 @@ export default function App() {
       <aside className="hidden lg:flex lg:sticky lg:top-0 lg:h-screen w-64 shrink-0 flex-col bg-[#0D1219] border-r border-[#1E2736]">
         <div className="h-14 px-5 flex items-center border-b border-[#1E2736]">
           <span className="text-base font-bold tracking-tight font-display text-[#E6EDF3] whitespace-nowrap">
-            LedgerTerminal
+            GitBooks
           </span>
         </div>
 
@@ -311,7 +311,7 @@ export default function App() {
           <aside className="relative z-10 w-64 max-w-[80vw] bg-[#0D1219] border-r border-[#1E2736] flex flex-col">
             <div className="h-14 px-4 flex items-center justify-between border-b border-[#1E2736]">
               <span className="text-base font-bold font-display text-[#E6EDF3]">
-                LedgerTerminal
+                GitBooks
               </span>
               <button
                 type="button"
@@ -403,7 +403,7 @@ export default function App() {
             </button>
             <div className="flex items-center gap-2 text-xs sm:text-sm min-w-0">
               <span className="text-[#6E7681] hidden sm:inline whitespace-nowrap">
-                LedgerTerminal
+                GitBooks
               </span>
               <span className="text-[#6E7681] hidden sm:inline" aria-hidden="true">
                 /

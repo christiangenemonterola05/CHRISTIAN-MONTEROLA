@@ -41,7 +41,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({
 
   const handleExportAudit = async () => {
     downloadCsvReport(
-      `LedgerTerminal_AuditLog_${activePeriod}.csv`,
+      `GitBooks_AuditLog_${activePeriod}.csv`,
       ['Sequence', 'Timestamp', 'Actor', 'Action', 'Entity Type', 'Entity ID', 'Summary', 'Previous Hash', 'Checksum'],
       filtered.map((l) => [
         l.sequence,

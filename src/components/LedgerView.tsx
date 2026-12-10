@@ -92,7 +92,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
         ]);
       }
     }
-    downloadCsvReport(`LedgerTerminal_GeneralLedger_${activePeriod}.csv`, headers, rows);
+    downloadCsvReport(`GitBooks_GeneralLedger_${activePeriod}.csv`, headers, rows);
     await onRecordExport('General Ledger', 'CSV', activePeriod);
   };
 

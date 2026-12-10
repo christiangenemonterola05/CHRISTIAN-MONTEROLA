@@ -58,7 +58,7 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
   const handleExportCsv = async () => {
     if (activeTab === 'pnl') {
       downloadCsvReport(
-        `LedgerTerminal_IncomeStatement_${period}.csv`,
+        `GitBooks_IncomeStatement_${period}.csv`,
         ['Section', 'Code', 'Account', 'Amount'],
         [
           ...pnl.revenueLines.map((l) => ['Revenue', l.code, l.name, (l.amountCents / 100).toFixed(2)]),
@@ -71,7 +71,7 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
       await onRecordExport('Income Statement', 'CSV', period);
     } else if (activeTab === 'balance_sheet') {
       downloadCsvReport(
-        `LedgerTerminal_BalanceSheet_${period}.csv`,
+        `GitBooks_BalanceSheet_${period}.csv`,
         ['Section', 'Code', 'Account', 'Balance'],
         [
           ...balanceSheet.assetLines.map((l) => ['Assets', l.code, l.name, (l.amountCents / 100).toFixed(2)]),
@@ -86,7 +86,7 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
       await onRecordExport('Balance Sheet', 'CSV', period);
     } else if (activeTab === 'trial_balance') {
       downloadCsvReport(
-        `LedgerTerminal_TrialBalance_${period}.csv`,
+        `GitBooks_TrialBalance_${period}.csv`,
         ['Code', 'Account', 'Type', 'Debit Balance', 'Credit Balance'],
         [
           ...trialBalance.rows.map((r) => [
@@ -108,7 +108,7 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
       await onRecordExport('Trial Balance', 'CSV', period);
     } else {
       downloadCsvReport(
-        `LedgerTerminal_CashFlow_${period}.csv`,
+        `GitBooks_CashFlow_${period}.csv`,
         ['Cash Flow Category', 'Amount'],
         [
           ['Operating Activities', (cashFlow.operatingCents / 100).toFixed(2)],
@@ -124,7 +124,7 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
   };
 
   const handleExportJson = async () => {
-    downloadJsonReport(`LedgerTerminal_Statements_${period}.json`, {
+    downloadJsonReport(`GitBooks_Statements_${period}.json`, {
       period,
       currency,
       isPeriodClosed,
@@ -138,7 +138,7 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
 
   const handleExportHtml = async () => {
     downloadHtmlStatementReport(
-      `LedgerTerminal_Financial_Package_${period}.html`,
+      `GitBooks_Financial_Package_${period}.html`,
       `Financial Statements — ${formatPeriodLabel(period)}`,
       `Reporting Currency: ${currency} · Period Status: ${isPeriodClosed ? 'Closed & Locked' : 'Open'}`,
       [
