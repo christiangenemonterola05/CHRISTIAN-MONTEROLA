@@ -1,0 +1,554 @@
+import { useMemo, useState } from 'react';
+import {
+  BookOpen,
+  CheckSquare,
+  FileSpreadsheet,
+  LayoutDashboard,
+  ListTree,
+  LogIn,
+  LogOut,
+  Menu,
+  Package,
+  PieChart,
+  Plus,
+  RotateCcw,
+  Shield,
+  X,
+} from 'lucide-react';
+import {
+  computeBalanceSheet,
+  computeBudgetProgress,
+  computeCashFlowStatement,
+  computeIncomeStatement,
+  computeMonthlyTrends,
+  computeRealTimeCashOutflowCents,
+  computeTrialBalance,
+  formatPeriodLabel,
+} from './accounting/engine';
+import type { CurrencyCode } from './accounting/types';
+import { AssetsInventoryView } from './components/AssetsInventoryView';
+import { AuditLogView } from './components/AuditLogView';
+import { BudgetsView } from './components/BudgetsView';
+import { ChartOfAccountsView } from './components/ChartOfAccountsView';
+import { LedgerView } from './components/LedgerView';
+import { NewEntryModal } from './components/NewEntryModal';
+import { OverviewView, type WorkspaceTab } from './components/OverviewView';
+import { ReconciliationView } from './components/ReconciliationView';
+import { StatementsView } from './components/StatementsView';
+import { useLedgerStore } from './state/useLedgerStore';
+
+const BASE_PERIODS = ['2026-10', '2026-11', '2026-12'];
+
+const CURRENCY_OPTIONS: { code: CurrencyCode; label: string }[] = [
+  { code: 'PHP', label: 'PHP (₱)' },
+  { code: 'USD', label: 'USD ($)' },
+  { code: 'EUR', label: 'EUR (€)' },
+  { code: 'GBP', label: 'GBP (£)' },
+  { code: 'CAD', label: 'CAD (C$)' },
+  { code: 'AUD', label: 'AUD (A$)' },
+];
+
+const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof LayoutDashboard }[] = [
+  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'ledger', label: 'Transactions', icon: BookOpen },
+  { id: 'accounts', label: 'Chart of Accounts', icon: ListTree },
+  { id: 'assets', label: 'Assets & Inventory', icon: Package },
+  { id: 'budgets', label: 'Budgets', icon: PieChart },
+  { id: 'reconciliation', label: 'Reconciliation', icon: CheckSquare },
+  { id: 'statements', label: 'Reports', icon: FileSpreadsheet },
+  { id: 'audit', label: 'Audit Log', icon: Shield },
+];
+
+export default function App() {
+  const {
+    user,
+    cloudLoading,
+    authError,
+    workspace,
+    isPeriodClosed,
+    createJournalEntry,
+    postDraftEntry,
+    voidAndReverseEntry,
+    addAccount,
+    updateAccountName,
+    toggleAccountActive,
+    upsertBudget,
+    deleteBudget,
+    runAutoReconcileAction,
+    createAdjustmentForBankItem,
+    importBankCsvLines,
+    closeAccountingPeriod,
+    recordReportExport,
+    setCurrency,
+    addFixedAsset,
+    updateFixedAsset,
+    deleteFixedAsset,
+    addInventoryItem,
+    updateInventoryCount,
+    deleteInventoryItem,
+    syncInventoryToLedger,
+    loginWithGoogle,
+    logout,
+    clearAllData,
+  } = useLedgerStore();
+
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
+  const [activePeriod, setActivePeriod] = useState<string>('2026-12');
+  const [ledgerAccountFilter, setLedgerAccountFilter] = useState<string | null>(null);
+  const [cashOutflowOnly, setCashOutflowOnly] = useState(false);
+  const [newEntryOpen, setNewEntryOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const availablePeriods = useMemo(() => {
+    const set = new Set<string>(BASE_PERIODS);
+    for (const e of workspace.journalEntries) set.add(e.period);
+    for (const b of workspace.budgets) set.add(b.period);
+    for (const r of workspace.reconciliationItems) set.add(r.period);
+    for (const c of workspace.closedPeriods) set.add(c.period);
+    set.add(activePeriod);
+    return Array.from(set).sort();
+  }, [
+    workspace.journalEntries,
+    workspace.budgets,
+    workspace.reconciliationItems,
+    workspace.closedPeriods,
+    activePeriod,
+  ]);
+
+  const pnl = useMemo(
+    () => computeIncomeStatement(workspace.accounts, workspace.journalEntries, activePeriod),
+    [workspace.accounts, workspace.journalEntries, activePeriod],
+  );
+
+  const balanceSheet = useMemo(
+    () => computeBalanceSheet(workspace.accounts, workspace.journalEntries, activePeriod),
+    [workspace.accounts, workspace.journalEntries, activePeriod],
+  );
+
+  const trialBalance = useMemo(
+    () =>
+      computeTrialBalance(workspace.accounts, workspace.journalEntries, {
+        upToPeriod: activePeriod,
+      }),
+    [workspace.accounts, workspace.journalEntries, activePeriod],
+  );
+
+  const cashFlow = useMemo(
+    () => computeCashFlowStatement(workspace.accounts, workspace.journalEntries, activePeriod),
+    [workspace.accounts, workspace.journalEntries, activePeriod],
+  );
+
+  const trends = useMemo(
+    () => computeMonthlyTrends(workspace.accounts, workspace.journalEntries, availablePeriods),
+    [workspace.accounts, workspace.journalEntries, availablePeriods],
+  );
+
+  const realTimeCashOutflowCents = useMemo(
+    () =>
+      computeRealTimeCashOutflowCents(
+        workspace.accounts,
+        workspace.journalEntries,
+        activePeriod,
+      ),
+    [workspace.accounts, workspace.journalEntries, activePeriod],
+  );
+
+  const budgets = useMemo(
+    () =>
+      computeBudgetProgress(
+        workspace.budgets,
+        workspace.accounts,
+        workspace.journalEntries,
+        activePeriod,
+        { cashOutflowOnly },
+      ),
+    [
+      workspace.budgets,
+      workspace.accounts,
+      workspace.journalEntries,
+      activePeriod,
+      cashOutflowOnly,
+    ],
+  );
+
+  const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
+  const periodClosed = isPeriodClosed(activePeriod);
+
+  const handleNavigate = (tab: WorkspaceTab, filterAccountId?: string) => {
+    setActiveTab(tab);
+    setLedgerAccountFilter(filterAccountId ?? null);
+    setMobileMenuOpen(false);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0A0E14] text-[#E6EDF3] flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:sticky lg:top-0 lg:h-screen w-64 shrink-0 flex-col bg-[#0D1219] border-r border-[#1E2736]">
+        <div className="h-14 px-5 flex items-center border-b border-[#1E2736]">
+          <span className="text-base font-bold tracking-tight font-display text-[#E6EDF3] whitespace-nowrap">
+            LedgerTerminal
+          </span>
+        </div>
+
+        <nav aria-label="Primary workspace navigation" className="flex-1 px-3 py-4 space-y-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => handleNavigate(item.id)}
+                className={`w-full flex items-center gap-3 px-3 py-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  isActive
+                    ? 'bg-[#161E2B] text-emerald-400 border border-[#242E3F]'
+                    : 'text-[#8B949E] hover:text-[#E6EDF3] hover:bg-[#131924] border border-transparent'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Auth & Cloud Sync Panel */}
+        <div className="p-4 border-t border-[#1E2736] space-y-3">
+          {user ? (
+            <div className="space-y-2.5">
+              <div className="text-xs">
+                <div className="text-[#E6EDF3] font-medium truncate">
+                  {user.displayName || 'Account Holder'}
+                </div>
+                <div className="text-[11px] font-mono text-[#6E7681] truncate">{user.email}</div>
+                <div className="text-[11px] font-mono text-emerald-400 mt-1">
+                  {cloudLoading ? 'Syncing online...' : 'Saved Online'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={logout}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#8B949E] hover:text-[#E6EDF3] border border-[#242E3F] hover:bg-[#161E2B] rounded transition-colors whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              <div className="text-xs">
+                <div className="text-[#E6EDF3] font-medium">Saved on This Device</div>
+                <div className="text-[11px] text-[#6E7681] mt-0.5">
+                  Sign in with Google to save your data online across devices.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={loginWithGoogle}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#2B374B] rounded transition-colors whitespace-nowrap"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                Sign in with Google
+              </button>
+              {!confirmClear ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(true)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] text-[#6E7681] hover:text-[#E6EDF3] transition-colors whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Clear All Data
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearAllData();
+                      setConfirmClear(false);
+                    }}
+                    className="flex-1 px-2 py-1 text-[11px] font-medium text-red-300 bg-red-950/50 border border-red-800/60 hover:bg-red-900/50 rounded"
+                  >
+                    Confirm Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClear(false)}
+                    className="px-2 py-1 text-[11px] text-[#8B949E] border border-[#242E3F] rounded hover:text-[#E6EDF3]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {authError && (
+            <div role="alert" className="text-[11px] text-red-400 break-words">
+              {authError}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/70"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="relative z-10 w-64 max-w-[80vw] bg-[#0D1219] border-r border-[#1E2736] flex flex-col">
+            <div className="h-14 px-4 flex items-center justify-between border-b border-[#1E2736]">
+              <span className="text-base font-bold font-display text-[#E6EDF3]">
+                LedgerTerminal
+              </span>
+              <button
+                type="button"
+                aria-label="Close navigation menu"
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-2 text-[#8B949E] hover:text-[#E6EDF3]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <nav aria-label="Mobile workspace navigation" className="flex-1 p-3 space-y-1">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const isActive = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleNavigate(item.id)}
+                    className={`w-full flex items-center gap-3 px-3 py-2.5 text-xs font-medium rounded-md ${
+                      isActive
+                        ? 'bg-[#161E2B] text-emerald-400 border border-[#242E3F]'
+                        : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+            <div className="p-4 border-t border-[#1E2736]">
+              {user ? (
+                <button
+                  type="button"
+                  onClick={logout}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-[#8B949E] border border-[#242E3F] rounded"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Sign Out
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={loginWithGoogle}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-[#E6EDF3] bg-[#18202C] border border-[#2B374B] rounded"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  Sign in with Google
+                </button>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-14 px-4 sm:px-6 bg-[#0D1219] border-b border-[#1E2736] flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open navigation menu"
+              className="lg:hidden p-2 -ml-2 text-[#8B949E] hover:text-[#E6EDF3]"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-2 text-xs sm:text-sm min-w-0">
+              <span className="text-[#6E7681] hidden sm:inline whitespace-nowrap">
+                LedgerTerminal
+              </span>
+              <span className="text-[#6E7681] hidden sm:inline" aria-hidden="true">
+                /
+              </span>
+              <h1 className="font-semibold font-display text-[#E6EDF3] truncate">
+                {activeNavMeta.label}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <select
+              aria-label="Select month"
+              value={activePeriod}
+              onChange={(e) => setActivePeriod(e.target.value)}
+              className="px-2.5 py-1.5 text-xs font-mono bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+            >
+              {availablePeriods.map((p) => (
+                <option key={p} value={p}>
+                  {formatPeriodLabel(p)}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Currency"
+              value={workspace.baseCurrency}
+              onChange={(e) => setCurrency(e.target.value as CurrencyCode)}
+              className="hidden sm:block px-2.5 py-1.5 text-xs font-mono bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+            >
+              {CURRENCY_OPTIONS.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setNewEntryOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Entry
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
+          {activeTab === 'overview' && (
+            <OverviewView
+              period={activePeriod}
+              currency={workspace.baseCurrency}
+              isPeriodClosed={periodClosed}
+              accounts={workspace.accounts}
+              pnl={pnl}
+              balanceSheet={balanceSheet}
+              cashFlow={cashFlow}
+              trialBalance={trialBalance}
+              trends={trends}
+              budgets={budgets}
+              realTimeCashOutflowCents={realTimeCashOutflowCents}
+              entries={workspace.journalEntries}
+              reconciliationItems={workspace.reconciliationItems}
+              onNavigate={handleNavigate}
+              onSelectPeriod={setActivePeriod}
+              onOpenNewEntry={() => setNewEntryOpen(true)}
+            />
+          )}
+
+          {activeTab === 'ledger' && (
+            <LedgerView
+              entries={workspace.journalEntries}
+              accounts={workspace.accounts}
+              currency={workspace.baseCurrency}
+              activePeriod={activePeriod}
+              initialAccountFilter={ledgerAccountFilter}
+              onClearAccountFilter={() => setLedgerAccountFilter(null)}
+              onPostDraft={postDraftEntry}
+              onVoidAndReverse={voidAndReverseEntry}
+              onOpenNewEntry={() => setNewEntryOpen(true)}
+              onRecordExport={recordReportExport}
+            />
+          )}
+
+          {activeTab === 'accounts' && (
+            <ChartOfAccountsView
+              accounts={workspace.accounts}
+              trialBalance={trialBalance}
+              currency={workspace.baseCurrency}
+              onAddAccount={addAccount}
+              onUpdateAccountName={updateAccountName}
+              onToggleActive={toggleAccountActive}
+            />
+          )}
+
+          {activeTab === 'assets' && (
+            <AssetsInventoryView
+              currency={workspace.baseCurrency}
+              activePeriod={activePeriod}
+              accounts={workspace.accounts}
+              trialBalance={trialBalance}
+              fixedAssets={workspace.fixedAssets}
+              inventoryItems={workspace.inventoryItems}
+              onAddFixedAsset={addFixedAsset}
+              onUpdateFixedAsset={updateFixedAsset}
+              onDeleteFixedAsset={deleteFixedAsset}
+              onAddInventoryItem={addInventoryItem}
+              onUpdateInventoryCount={updateInventoryCount}
+              onDeleteInventoryItem={deleteInventoryItem}
+              onSyncInventoryToLedger={syncInventoryToLedger}
+            />
+          )}
+
+          {activeTab === 'budgets' && (
+            <BudgetsView
+              period={activePeriod}
+              currency={workspace.baseCurrency}
+              accounts={workspace.accounts}
+              budgets={budgets}
+              realTimeCashOutflowCents={realTimeCashOutflowCents}
+              cashOutflowOnly={cashOutflowOnly}
+              onToggleCashOutflowOnly={setCashOutflowOnly}
+              onUpsertBudget={upsertBudget}
+              onDeleteBudget={deleteBudget}
+            />
+          )}
+
+          {activeTab === 'reconciliation' && (
+            <ReconciliationView
+              period={activePeriod}
+              currency={workspace.baseCurrency}
+              accounts={workspace.accounts}
+              entries={workspace.journalEntries}
+              items={workspace.reconciliationItems}
+              onRunAutoReconcile={runAutoReconcileAction}
+              onCreateAdjustment={createAdjustmentForBankItem}
+              onImportCsv={importBankCsvLines}
+            />
+          )}
+
+          {activeTab === 'statements' && (
+            <StatementsView
+              period={activePeriod}
+              currency={workspace.baseCurrency}
+              isPeriodClosed={periodClosed}
+              pnl={pnl}
+              balanceSheet={balanceSheet}
+              trialBalance={trialBalance}
+              cashFlow={cashFlow}
+              onClosePeriod={closeAccountingPeriod}
+              onRecordExport={recordReportExport}
+            />
+          )}
+
+          {activeTab === 'audit' && (
+            <AuditLogView
+              logs={workspace.auditLogs}
+              onRecordExport={recordReportExport}
+              activePeriod={activePeriod}
+            />
+          )}
+        </main>
+      </div>
+
+      <NewEntryModal
+        open={newEntryOpen}
+        onClose={() => setNewEntryOpen(false)}
+        accounts={workspace.accounts}
+        currency={workspace.baseCurrency}
+        defaultPeriod={activePeriod}
+        onSubmit={createJournalEntry}
+      />
+    </div>
+  );
+}

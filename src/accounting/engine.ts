@@ -1,0 +1,929 @@
+import type {
+  Account,
+  AccountType,
+  AuditLogEntry,
+  BalanceSheetReport,
+  Budget,
+  BudgetProgress,
+  CashFlowReport,
+  CurrencyCode,
+  FixedAsset,
+  IncomeStatementReport,
+  InventoryItem,
+  JournalEntry,
+  JournalLine,
+  MonthlyTrendPoint,
+  NormalBalance,
+  ReconciliationItem,
+  ReconciliationSuggestion,
+  StatementLine,
+  TrialBalanceReport,
+  TrialBalanceRow,
+} from './types';
+
+const CURRENCY_SYMBOLS: Record<CurrencyCode, string> = {
+  PHP: '₱',
+  USD: '$',
+  EUR: '€',
+  GBP: '£',
+  CAD: 'C$',
+  AUD: 'A$',
+};
+
+export function getCurrencySymbol(currency: CurrencyCode = 'PHP'): string {
+  return CURRENCY_SYMBOLS[currency] ?? '₱';
+}
+
+export function getNormalBalanceForType(type: AccountType): NormalBalance {
+  return type === 'asset' || type === 'expense' ? 'debit' : 'credit';
+}
+
+export function formatMoney(cents: number, currency: CurrencyCode = 'PHP', showSign = false): string {
+  const symbol = CURRENCY_SYMBOLS[currency] ?? '₱';
+  const abs = Math.abs(Math.round(cents));
+  const amount = (abs / 100).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (cents < 0) {
+    return `-${symbol}${amount}`;
+  }
+  if (showSign && cents > 0) {
+    return `+${symbol}${amount}`;
+  }
+  return `${symbol}${amount}`;
+}
+
+export function parseMoneyToCents(raw: string | number): number {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return 0;
+    return Math.round(raw * 100);
+  }
+  const cleaned = raw.replace(/[^0-9.-]/g, '');
+  if (!cleaned) return 0;
+  const parsed = Number.parseFloat(cleaned);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.round(parsed * 100);
+}
+
+export interface JournalValidationResult {
+  valid: boolean;
+  error: string | null;
+  totalDebitCents: number;
+  totalCreditCents: number;
+}
+
+export function validateJournalEntryLines(
+  lines: JournalLine[],
+  accounts: Account[],
+  currency: CurrencyCode = 'PHP',
+): JournalValidationResult {
+  if (!Array.isArray(lines) || lines.length < 2) {
+    return {
+      valid: false,
+      error: 'Each entry needs at least 2 lines (one debit and one credit).',
+      totalDebitCents: 0,
+      totalCreditCents: 0,
+    };
+  }
+  if (lines.length > 20) {
+    return {
+      valid: false,
+      error: 'A single entry cannot have more than 20 lines.',
+      totalDebitCents: 0,
+      totalCreditCents: 0,
+    };
+  }
+
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+  let totalDebitCents = 0;
+  let totalCreditCents = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!accountMap.has(line.accountId)) {
+      return {
+        valid: false,
+        error: `Line ${i + 1} uses an account that does not exist.`,
+        totalDebitCents,
+        totalCreditCents,
+      };
+    }
+    if (!Number.isInteger(line.debitCents) || !Number.isInteger(line.creditCents)) {
+      return {
+        valid: false,
+        error: `Line ${i + 1} amounts must be valid numbers.`,
+        totalDebitCents,
+        totalCreditCents,
+      };
+    }
+    if (line.debitCents < 0 || line.creditCents < 0) {
+      return {
+        valid: false,
+        error: `Line ${i + 1} cannot have negative amounts.`,
+        totalDebitCents,
+        totalCreditCents,
+      };
+    }
+    if (line.debitCents > 0 && line.creditCents > 0) {
+      return {
+        valid: false,
+        error: `Line ${i + 1} cannot have both debit and credit on the same line.`,
+        totalDebitCents,
+        totalCreditCents,
+      };
+    }
+    if (line.debitCents === 0 && line.creditCents === 0) {
+      return {
+        valid: false,
+        error: `Line ${i + 1} must be greater than zero.`,
+        totalDebitCents,
+        totalCreditCents,
+      };
+    }
+    totalDebitCents += line.debitCents;
+    totalCreditCents += line.creditCents;
+  }
+
+  if (totalDebitCents <= 0) {
+    return {
+      valid: false,
+      error: 'Total amount must be greater than zero.',
+      totalDebitCents,
+      totalCreditCents,
+    };
+  }
+
+  if (totalDebitCents !== totalCreditCents) {
+    const diff = Math.abs(totalDebitCents - totalCreditCents);
+    return {
+      valid: false,
+      error: `Debits and credits do not match (difference: ${formatMoney(diff, currency)}).`,
+      totalDebitCents,
+      totalCreditCents,
+    };
+  }
+
+  return {
+    valid: true,
+    error: null,
+    totalDebitCents,
+    totalCreditCents,
+  };
+}
+
+export function computeTrialBalance(
+  accounts: Account[],
+  entries: JournalEntry[],
+  options?: { upToPeriod?: string; onlyPeriod?: string; excludeClosing?: boolean },
+): TrialBalanceReport {
+  const debitSums = new Map<string, number>();
+  const creditSums = new Map<string, number>();
+
+  for (const entry of entries) {
+    if (entry.status !== 'posted') continue;
+    if (options?.excludeClosing && entry.source === 'closing') continue;
+    if (options?.upToPeriod && entry.period > options.upToPeriod) continue;
+    if (options?.onlyPeriod && entry.period !== options.onlyPeriod) continue;
+
+    for (const line of entry.lines) {
+      debitSums.set(line.accountId, (debitSums.get(line.accountId) ?? 0) + line.debitCents);
+      creditSums.set(line.accountId, (creditSums.get(line.accountId) ?? 0) + line.creditCents);
+    }
+  }
+
+  const sortedAccounts = [...accounts].sort((a, b) => a.code.localeCompare(b.code));
+  const rows: TrialBalanceRow[] = [];
+  let totalDebitsCents = 0;
+  let totalCreditsCents = 0;
+
+  for (const acc of sortedAccounts) {
+    const debitTotalCents = debitSums.get(acc.id) ?? 0;
+    const creditTotalCents = creditSums.get(acc.id) ?? 0;
+    const rawDiff = debitTotalCents - creditTotalCents;
+
+    const debitBalanceCents = rawDiff > 0 ? rawDiff : 0;
+    const creditBalanceCents = rawDiff < 0 ? Math.abs(rawDiff) : 0;
+    const netBalanceCents =
+      acc.normalBalance === 'debit'
+        ? debitTotalCents - creditTotalCents
+        : creditTotalCents - debitTotalCents;
+
+    totalDebitsCents += debitBalanceCents;
+    totalCreditsCents += creditBalanceCents;
+
+    rows.push({
+      accountId: acc.id,
+      code: acc.code,
+      name: acc.name,
+      type: acc.type,
+      normalBalance: acc.normalBalance,
+      debitTotalCents,
+      creditTotalCents,
+      debitBalanceCents,
+      creditBalanceCents,
+      netBalanceCents,
+    });
+  }
+
+  const differenceCents = totalDebitsCents - totalCreditsCents;
+  return {
+    rows,
+    totalDebitsCents,
+    totalCreditsCents,
+    isBalanced: differenceCents === 0,
+    differenceCents,
+  };
+}
+
+export function computeIncomeStatement(
+  accounts: Account[],
+  entries: JournalEntry[],
+  period: string,
+): IncomeStatementReport {
+  const tb = computeTrialBalance(accounts, entries, {
+    onlyPeriod: period,
+    excludeClosing: true,
+  });
+
+  const accMap = new Map(accounts.map((a) => [a.id, a]));
+  const revenueLines: StatementLine[] = [];
+  const expenseLines: StatementLine[] = [];
+  let totalRevenueCents = 0;
+  let totalExpenseCents = 0;
+
+  for (const row of tb.rows) {
+    const acc = accMap.get(row.accountId);
+    if (!acc) continue;
+    if (acc.type === 'revenue' && row.netBalanceCents !== 0) {
+      revenueLines.push({
+        accountId: acc.id,
+        code: acc.code,
+        name: acc.name,
+        subtype: acc.subtype,
+        amountCents: row.netBalanceCents,
+      });
+      totalRevenueCents += row.netBalanceCents;
+    } else if (acc.type === 'expense' && row.netBalanceCents !== 0) {
+      expenseLines.push({
+        accountId: acc.id,
+        code: acc.code,
+        name: acc.name,
+        subtype: acc.subtype,
+        amountCents: row.netBalanceCents,
+      });
+      totalExpenseCents += row.netBalanceCents;
+    }
+  }
+
+  const netIncomeCents = totalRevenueCents - totalExpenseCents;
+  const savingsRatePct =
+    totalRevenueCents > 0 ? Math.round((netIncomeCents / totalRevenueCents) * 1000) / 10 : 0;
+
+  return {
+    period,
+    revenueLines,
+    expenseLines,
+    totalRevenueCents,
+    totalExpenseCents,
+    netIncomeCents,
+    savingsRatePct,
+  };
+}
+
+export function computeBalanceSheet(
+  accounts: Account[],
+  entries: JournalEntry[],
+  upToPeriod: string,
+): BalanceSheetReport {
+  // Cumulative trial balance including all posted entries up to period (including closing entries if closed)
+  const tb = computeTrialBalance(accounts, entries, { upToPeriod });
+  const accMap = new Map(accounts.map((a) => [a.id, a]));
+
+  const assetLines: StatementLine[] = [];
+  const liabilityLines: StatementLine[] = [];
+  const equityLines: StatementLine[] = [];
+
+  let totalAssetsCents = 0;
+  let totalLiabilitiesCents = 0;
+  let baseEquityCents = 0;
+  let unclosedNetIncomeCents = 0;
+
+  for (const row of tb.rows) {
+    const acc = accMap.get(row.accountId);
+    if (!acc) continue;
+    if (acc.type === 'asset' && row.netBalanceCents !== 0) {
+      assetLines.push({
+        accountId: acc.id,
+        code: acc.code,
+        name: acc.name,
+        subtype: acc.subtype,
+        amountCents: row.netBalanceCents,
+      });
+      totalAssetsCents += row.netBalanceCents;
+    } else if (acc.type === 'liability' && row.netBalanceCents !== 0) {
+      liabilityLines.push({
+        accountId: acc.id,
+        code: acc.code,
+        name: acc.name,
+        subtype: acc.subtype,
+        amountCents: row.netBalanceCents,
+      });
+      totalLiabilitiesCents += row.netBalanceCents;
+    } else if (acc.type === 'equity' && row.netBalanceCents !== 0) {
+      equityLines.push({
+        accountId: acc.id,
+        code: acc.code,
+        name: acc.name,
+        subtype: acc.subtype,
+        amountCents: row.netBalanceCents,
+      });
+      baseEquityCents += row.netBalanceCents;
+    } else if (acc.type === 'revenue') {
+      unclosedNetIncomeCents += row.netBalanceCents;
+    } else if (acc.type === 'expense') {
+      unclosedNetIncomeCents -= row.netBalanceCents;
+    }
+  }
+
+  const totalEquityCents = baseEquityCents + unclosedNetIncomeCents;
+  const varianceCents = totalAssetsCents - (totalLiabilitiesCents + totalEquityCents);
+
+  return {
+    period: upToPeriod,
+    assetLines,
+    liabilityLines,
+    equityLines,
+    currentNetIncomeCents: unclosedNetIncomeCents,
+    totalAssetsCents,
+    totalLiabilitiesCents,
+    totalEquityCents,
+    isBalanced: varianceCents === 0,
+    varianceCents,
+  };
+}
+
+export function computeCashFlowStatement(
+  accounts: Account[],
+  entries: JournalEntry[],
+  period: string,
+): CashFlowReport {
+  const cashAccountIds = new Set(accounts.filter((a) => a.isCash).map((a) => a.id));
+  const accMap = new Map(accounts.map((a) => [a.id, a]));
+
+  let beginningCashCents = 0;
+  let operatingCents = 0;
+  let investingCents = 0;
+  let financingCents = 0;
+
+  for (const entry of entries) {
+    if (entry.status !== 'posted' || entry.source === 'closing') continue;
+
+    let entryCashDelta = 0;
+    const counterTypes = new Set<AccountType>();
+    for (const line of entry.lines) {
+      if (cashAccountIds.has(line.accountId)) {
+        entryCashDelta += line.debitCents - line.creditCents;
+      } else {
+        const acc = accMap.get(line.accountId);
+        if (acc) counterTypes.add(acc.type);
+      }
+    }
+
+    if (entryCashDelta === 0) continue;
+
+    if (entry.period < period) {
+      beginningCashCents += entryCashDelta;
+    } else if (entry.period === period) {
+      if (counterTypes.has('equity') || counterTypes.has('liability')) {
+        // Distinguish short-term credit card operating spend vs equity/long-term financing
+        const hasEquity = counterTypes.has('equity');
+        if (hasEquity) {
+          financingCents += entryCashDelta;
+        } else {
+          operatingCents += entryCashDelta;
+        }
+      } else if (counterTypes.has('asset')) {
+        // Non-cash asset purchase/sale (e.g., Equipment)
+        investingCents += entryCashDelta;
+      } else {
+        operatingCents += entryCashDelta;
+      }
+    }
+  }
+
+  const netCashChangeCents = operatingCents + investingCents + financingCents;
+  const endingCashCents = beginningCashCents + netCashChangeCents;
+
+  return {
+    period,
+    operatingCents,
+    investingCents,
+    financingCents,
+    netCashChangeCents,
+    beginningCashCents,
+    endingCashCents,
+  };
+}
+
+export function computeRealTimeCashOutflowCents(
+  accounts: Account[],
+  entries: JournalEntry[],
+  period: string,
+): number {
+  const cashAccountIds = new Set(accounts.filter((a) => a.isCash).map((a) => a.id));
+  let totalOutflow = 0;
+
+  for (const entry of entries) {
+    if (entry.status !== 'posted' || entry.source === 'closing' || entry.period !== period) {
+      continue;
+    }
+    const allLinesAreCash =
+      entry.lines.length > 0 && entry.lines.every((l) => cashAccountIds.has(l.accountId));
+    if (allLinesAreCash) {
+      // Cash-to-cash transfer (e.g., Cash on Hand -> Bank Checking) is not an outflow
+      continue;
+    }
+
+    for (const line of entry.lines) {
+      if (!cashAccountIds.has(line.accountId)) continue;
+      if (entry.source === 'reversal') {
+        totalOutflow -= line.debitCents;
+      } else {
+        totalOutflow += line.creditCents;
+      }
+    }
+  }
+
+  return Math.max(0, totalOutflow);
+}
+
+export function computeBudgetProgress(
+  budgets: Budget[],
+  accounts: Account[],
+  entries: JournalEntry[],
+  period: string,
+  options?: { cashOutflowOnly?: boolean },
+): BudgetProgress[] {
+  const cashAccountIds = new Set(accounts.filter((a) => a.isCash).map((a) => a.id));
+  const accMap = new Map(accounts.map((a) => [a.id, a]));
+
+  const netDebitByAccount = new Map<string, number>();
+  const cashBackedByAccount = new Map<string, number>();
+  const liabilityPaymentsByAccount = new Map<string, number>();
+
+  for (const entry of entries) {
+    if (entry.status !== 'posted' || entry.source === 'closing' || entry.period !== period) {
+      continue;
+    }
+    const touchesCashOutflow = entry.lines.some(
+      (l) =>
+        cashAccountIds.has(l.accountId) &&
+        (entry.source === 'reversal' ? l.debitCents > 0 : l.creditCents > 0),
+    );
+
+    for (const line of entry.lines) {
+      const delta = line.debitCents - line.creditCents;
+      netDebitByAccount.set(line.accountId, (netDebitByAccount.get(line.accountId) ?? 0) + delta);
+
+      if (touchesCashOutflow) {
+        cashBackedByAccount.set(
+          line.accountId,
+          (cashBackedByAccount.get(line.accountId) ?? 0) + delta,
+        );
+      }
+
+      const acc = accMap.get(line.accountId);
+      if (acc?.type === 'liability') {
+        // For Credit Cards, Loans, and Bills Payable, real-time budget outflow tracks payments made (debits),
+        // not new charges (credits). Reversals subtract any reversed payment credit.
+        const paymentDelta =
+          entry.source === 'reversal' ? -line.creditCents : line.debitCents;
+        liabilityPaymentsByAccount.set(
+          line.accountId,
+          (liabilityPaymentsByAccount.get(line.accountId) ?? 0) + paymentDelta,
+        );
+      }
+    }
+  }
+
+  return budgets
+    .filter((b) => b.period === period)
+    .map((budget) => {
+      const acc = accMap.get(budget.accountId);
+      const accountType: AccountType = acc?.type ?? 'expense';
+      const syncedBudget: Budget = acc
+        ? { ...budget, accountCode: acc.code, accountName: acc.name }
+        : budget;
+
+      let actualCents = 0;
+      let cashPaidCents = 0;
+
+      if (accountType === 'liability') {
+        const paid = Math.max(0, liabilityPaymentsByAccount.get(budget.accountId) ?? 0);
+        actualCents = paid;
+        cashPaidCents = paid;
+      } else {
+        const totalExpense = Math.max(0, netDebitByAccount.get(budget.accountId) ?? 0);
+        const cashExpense = Math.max(0, cashBackedByAccount.get(budget.accountId) ?? 0);
+        cashPaidCents = cashExpense;
+        actualCents = options?.cashOutflowOnly ? cashExpense : totalExpense;
+      }
+
+      const remainingCents = budget.limitCents - actualCents;
+      const utilizationPct =
+        budget.limitCents > 0 ? Math.round((actualCents / budget.limitCents) * 1000) / 10 : 0;
+
+      let status: BudgetProgress['status'] = 'nominal';
+      if (actualCents > budget.limitCents) {
+        status = 'exceeded';
+      } else if (utilizationPct >= budget.alertThresholdPct) {
+        status = 'warning';
+      }
+
+      return {
+        budget: syncedBudget,
+        accountType,
+        actualCents,
+        cashPaidCents,
+        remainingCents,
+        utilizationPct,
+        status,
+      };
+    })
+    .sort((a, b) => b.utilizationPct - a.utilizationPct);
+}
+
+export interface FixedAssetSummary {
+  totalCount: number;
+  activeCount: number;
+  totalCostCents: number;
+  totalAccumulatedDepCents: number;
+  totalBookValueCents: number;
+  monthlyDepEstimateCents: number;
+}
+
+export function computeFixedAssetSummary(assets: FixedAsset[]): FixedAssetSummary {
+  let activeCount = 0;
+  let totalCostCents = 0;
+  let totalAccumulatedDepCents = 0;
+  let monthlyDepEstimateCents = 0;
+
+  for (const asset of assets) {
+    if (asset.status !== 'active') continue;
+    activeCount++;
+    totalCostCents += asset.costCents;
+    totalAccumulatedDepCents += asset.accumulatedDepCents;
+    const depreciable = Math.max(0, asset.costCents - asset.salvageValueCents);
+    if (asset.usefulLifeMonths > 0) {
+      monthlyDepEstimateCents += Math.round(depreciable / asset.usefulLifeMonths);
+    }
+  }
+
+  return {
+    totalCount: assets.length,
+    activeCount,
+    totalCostCents,
+    totalAccumulatedDepCents,
+    totalBookValueCents: Math.max(0, totalCostCents - totalAccumulatedDepCents),
+    monthlyDepEstimateCents,
+  };
+}
+
+export interface InventorySummary {
+  itemCount: number;
+  totalUnits: number;
+  totalValueCents: number;
+  lowStockCount: number;
+}
+
+export function computeInventorySummary(items: InventoryItem[]): InventorySummary {
+  let totalUnits = 0;
+  let totalValueCents = 0;
+  let lowStockCount = 0;
+
+  for (const item of items) {
+    totalUnits += item.quantity;
+    totalValueCents += Math.round(item.quantity * item.unitCostCents);
+    if (item.quantity <= item.reorderLevel) {
+      lowStockCount++;
+    }
+  }
+
+  return {
+    itemCount: items.length,
+    totalUnits: Math.round(totalUnits * 100) / 100,
+    totalValueCents,
+    lowStockCount,
+  };
+}
+
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function formatPeriodLabel(period: string): string {
+  const [y, m] = period.split('-');
+  const monthIdx = Number.parseInt(m, 10) - 1;
+  return `${MONTH_NAMES[monthIdx] ?? m} ${y}`;
+}
+
+export function computeMonthlyTrends(
+  accounts: Account[],
+  entries: JournalEntry[],
+  periods: string[],
+): MonthlyTrendPoint[] {
+  return periods.map((period) => {
+    const pnl = computeIncomeStatement(accounts, entries, period);
+    return {
+      period,
+      label: formatPeriodLabel(period),
+      revenueCents: pnl.totalRevenueCents,
+      expenseCents: pnl.totalExpenseCents,
+      netCents: pnl.netIncomeCents,
+    };
+  });
+}
+
+function daysBetween(dateA: string, dateB: string): number {
+  const tA = Date.parse(`${dateA}T00:00:00Z`);
+  const tB = Date.parse(`${dateB}T00:00:00Z`);
+  if (Number.isNaN(tA) || Number.isNaN(tB)) return 999;
+  return Math.abs(Math.round((tA - tB) / (1000 * 60 * 60 * 24)));
+}
+
+function tokenSimilarity(a: string, b: string): number {
+  const stop = new Set(['the', 'and', 'for', 'with', 'from', 'payment', 'ach', 'card']);
+  const tokensA = new Set(
+    a
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length > 2 && !stop.has(t)),
+  );
+  const tokensB = new Set(
+    b
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length > 2 && !stop.has(t)),
+  );
+  if (tokensA.size === 0 || tokensB.size === 0) return 0;
+  let overlap = 0;
+  for (const t of tokensA) {
+    if (tokensB.has(t)) overlap++;
+  }
+  return overlap / Math.max(tokensA.size, tokensB.size);
+}
+
+export function runAutoReconciliation(
+  items: ReconciliationItem[],
+  entries: JournalEntry[],
+): ReconciliationSuggestion[] {
+  const suggestions: ReconciliationSuggestion[] = [];
+  const usedEntryIds = new Set(
+    items.filter((i) => i.matchStatus === 'matched' && i.matchedEntryId).map((i) => i.matchedEntryId),
+  );
+
+  for (const item of items) {
+    if (item.matchStatus !== 'unmatched') continue;
+
+    let bestEntry: JournalEntry | null = null;
+    let bestScore = 0;
+    let bestReason = '';
+
+    for (const entry of entries) {
+      if (entry.status !== 'posted' || entry.source === 'closing') continue;
+      if (usedEntryIds.has(entry.id)) continue;
+
+      // Find cash movement on the target bankAccountId
+      const cashLine = entry.lines.find((l) => l.accountId === item.bankAccountId);
+      if (!cashLine) continue;
+
+      const entryCashAmount =
+        item.direction === 'inflow' ? cashLine.debitCents : cashLine.creditCents;
+      if (entryCashAmount !== item.amountCents) continue;
+
+      const diffDays = daysBetween(item.statementDate, entry.date);
+      if (diffDays > 7) continue;
+
+      const textScore = tokenSimilarity(item.description, `${entry.memo} ${entry.reference}`);
+      const dateScore = Math.max(0, 1 - diffDays / 7);
+      const confidence = Math.min(100, Math.round(65 + dateScore * 20 + textScore * 15));
+
+      if (confidence > bestScore) {
+        bestScore = confidence;
+        bestEntry = entry;
+        bestReason =
+          diffDays === 0
+            ? `Exact amount & same-day match (${entry.entryNumber})`
+            : `Exact amount within ${diffDays}d (${entry.entryNumber})`;
+      }
+    }
+
+    if (bestEntry && bestScore >= 70) {
+      usedEntryIds.add(bestEntry.id);
+      suggestions.push({
+        itemId: item.id,
+        matchedEntryId: bestEntry.id,
+        confidence: bestScore,
+        reason: bestReason,
+      });
+    }
+  }
+
+  return suggestions;
+}
+
+export function buildClosingEntry(
+  accounts: Account[],
+  entries: JournalEntry[],
+  period: string,
+  retainedEarningsAccountId: string,
+  entryNumber: string,
+  ownerId: string,
+): { entry: JournalEntry | null; netIncomeCents: number } {
+  const pnl = computeIncomeStatement(accounts, entries, period);
+  const accMap = new Map(accounts.map((a) => [a.id, a]));
+  const retainedAcc = accMap.get(retainedEarningsAccountId);
+  if (!retainedAcc) {
+    throw new Error('Retained Earnings equity account not found.');
+  }
+
+  const lines: JournalLine[] = [];
+  for (const rev of pnl.revenueLines) {
+    if (rev.amountCents > 0) {
+      lines.push({
+        accountId: rev.accountId,
+        accountCode: rev.code,
+        accountName: rev.name,
+        debitCents: rev.amountCents,
+        creditCents: 0,
+        memo: `Close revenue for ${period}`,
+      });
+    } else if (rev.amountCents < 0) {
+      lines.push({
+        accountId: rev.accountId,
+        accountCode: rev.code,
+        accountName: rev.name,
+        debitCents: 0,
+        creditCents: Math.abs(rev.amountCents),
+        memo: `Close revenue for ${period}`,
+      });
+    }
+  }
+
+  for (const exp of pnl.expenseLines) {
+    if (exp.amountCents > 0) {
+      lines.push({
+        accountId: exp.accountId,
+        accountCode: exp.code,
+        accountName: exp.name,
+        debitCents: 0,
+        creditCents: exp.amountCents,
+        memo: `Close expense for ${period}`,
+      });
+    } else if (exp.amountCents < 0) {
+      lines.push({
+        accountId: exp.accountId,
+        accountCode: exp.code,
+        accountName: exp.name,
+        debitCents: Math.abs(exp.amountCents),
+        creditCents: 0,
+        memo: `Close expense for ${period}`,
+      });
+    }
+  }
+
+  if (lines.length === 0) {
+    return { entry: null, netIncomeCents: 0 };
+  }
+
+  if (pnl.netIncomeCents > 0) {
+    lines.push({
+      accountId: retainedAcc.id,
+      accountCode: retainedAcc.code,
+      accountName: retainedAcc.name,
+      debitCents: 0,
+      creditCents: pnl.netIncomeCents,
+      memo: `Net income transferred to Retained Earnings (${period})`,
+    });
+  } else if (pnl.netIncomeCents < 0) {
+    lines.push({
+      accountId: retainedAcc.id,
+      accountCode: retainedAcc.code,
+      accountName: retainedAcc.name,
+      debitCents: Math.abs(pnl.netIncomeCents),
+      creditCents: 0,
+      memo: `Net loss transferred to Retained Earnings (${period})`,
+    });
+  }
+
+  const totalCents = lines.reduce((sum, l) => sum + l.debitCents, 0);
+  const [y, m] = period.split('-');
+  const lastDay = new Date(Date.UTC(Number(y), Number(m), 0)).getUTCDate();
+  const closingDate = `${period}-${String(lastDay).padStart(2, '0')}`;
+
+  return {
+    netIncomeCents: pnl.netIncomeCents,
+    entry: {
+      id: `je-close-${period}`,
+      ownerId,
+      entryNumber,
+      date: closingDate,
+      period,
+      memo: `Period-End Closing Entry (${period})`,
+      reference: `CLOSE-${period}`,
+      source: 'closing',
+      status: 'posted',
+      reconciled: true,
+      totalCents,
+      lines,
+    },
+  };
+}
+
+export function buildReversalEntry(
+  original: JournalEntry,
+  newEntryNumber: string,
+  reversalDate: string,
+): JournalEntry {
+  const reversalLines: JournalLine[] = original.lines.map((l) => ({
+    accountId: l.accountId,
+    accountCode: l.accountCode,
+    accountName: l.accountName,
+    debitCents: l.creditCents,
+    creditCents: l.debitCents,
+    memo: `Reversal of ${original.entryNumber}`,
+  }));
+
+  return {
+    id: `je-rev-${Date.now()}`,
+    ownerId: original.ownerId,
+    entryNumber: newEntryNumber,
+    date: reversalDate,
+    period: reversalDate.slice(0, 7),
+    memo: `Reversal of ${original.entryNumber}: ${original.memo}`,
+    reference: `REV-${original.entryNumber}`,
+    source: 'reversal',
+    status: 'posted',
+    reconciled: false,
+    totalCents: original.totalCents,
+    lines: reversalLines,
+  };
+}
+
+export function computeAuditChecksum(
+  previousHash: string,
+  sequence: number,
+  action: string,
+  entityType: string,
+  entityId: string,
+  summary: string,
+): string {
+  const payload = `${previousHash}|${sequence}|${action}|${entityType}|${entityId}|${summary}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < payload.length; i++) {
+    const ch = payload.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const part1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const part2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `${part1}${part2}`;
+}
+
+export function verifyAuditChain(logs: AuditLogEntry[]): { valid: boolean; brokenAtSequence: number | null } {
+  const ordered = [...logs].sort((a, b) => a.sequence - b.sequence);
+  let expectedPrev = '0000000000000000';
+  for (const log of ordered) {
+    if (log.previousHash !== expectedPrev) {
+      return { valid: false, brokenAtSequence: log.sequence };
+    }
+    const recomputed = computeAuditChecksum(
+      log.previousHash,
+      log.sequence,
+      log.action,
+      log.entityType,
+      log.entityId,
+      log.summary,
+    );
+    if (recomputed !== log.checksum) {
+      return { valid: false, brokenAtSequence: log.sequence };
+    }
+    expectedPrev = log.checksum;
+  }
+  return { valid: true, brokenAtSequence: null };
+}
+
+export function buildCsvString(headers: string[], rows: (string | number)[][]): string {
+  const escapeCell = (val: string | number) => {
+    const s = String(val ?? '');
+    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  return [headers.map(escapeCell).join(','), ...rows.map((r) => r.map(escapeCell).join(','))].join('\n');
+}

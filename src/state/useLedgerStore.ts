@@ -1,0 +1,1989 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  buildClosingEntry,
+  computeAuditChecksum,
+  formatMoney,
+  getNormalBalanceForType,
+  runAutoReconciliation,
+  validateJournalEntryLines,
+} from '../accounting/engine';
+import { createCleanAccounts, createFreshWorkspace } from '../accounting/seedData';
+import type {
+  Account,
+  AccountType,
+  AuditLogEntry,
+  Budget,
+  ClosedPeriod,
+  CurrencyCode,
+  FixedAsset,
+  FixedAssetStatus,
+  InventoryItem,
+  JournalEntry,
+  JournalLine,
+  JournalStatus,
+  ReconciliationItem,
+  WorkspaceState,
+} from '../accounting/types';
+import {
+  db,
+  handleFirestoreError,
+  OperationType,
+  signInWithGoogle,
+  signOutUser,
+  subscribeAuth,
+} from '../firebase/client';
+
+const LEGACY_STORAGE_KEY = 'ledgerterminal_workspace_v1';
+const LOCAL_STORAGE_KEY = 'ledgerterminal_workspace_v2';
+
+function ensureCoreAccounts(accounts: Account[], ownerId: string): Account[] {
+  const existingCodes = new Set(accounts.map((a) => a.code));
+  const defaults = createCleanAccounts(ownerId).filter((a) => !existingCodes.has(a.code));
+  if (defaults.length === 0) return accounts;
+  return [...accounts, ...defaults].sort((a, b) => a.code.localeCompare(b.code));
+}
+
+function loadLocalWorkspace(): WorkspaceState {
+  try {
+    window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+    const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<WorkspaceState>;
+      if (parsed && Array.isArray(parsed.accounts) && Array.isArray(parsed.journalEntries)) {
+        return {
+          baseCurrency: parsed.baseCurrency ?? 'PHP',
+          accounts: ensureCoreAccounts(parsed.accounts, 'local-workspace'),
+          journalEntries: parsed.journalEntries,
+          budgets: Array.isArray(parsed.budgets) ? parsed.budgets : [],
+          reconciliationItems: Array.isArray(parsed.reconciliationItems)
+            ? parsed.reconciliationItems
+            : [],
+          closedPeriods: Array.isArray(parsed.closedPeriods) ? parsed.closedPeriods : [],
+          auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+          fixedAssets: Array.isArray(parsed.fixedAssets) ? parsed.fixedAssets : [],
+          inventoryItems: Array.isArray(parsed.inventoryItems) ? parsed.inventoryItems : [],
+        };
+      }
+    }
+  } catch {
+    // fallback to clean workspace
+  }
+  const initial = createFreshWorkspace();
+  try {
+    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(initial));
+  } catch {
+    // ignore storage quota errors
+  }
+  return initial;
+}
+
+function saveLocalWorkspace(state: WorkspaceState): void {
+  try {
+    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore
+  }
+}
+
+export interface StoreActionResult {
+  ok: boolean;
+  error?: string;
+}
+
+export function useLedgerStore() {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [workspace, setWorkspace] = useState<WorkspaceState>(() => loadLocalWorkspace());
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+
+  // Subscribe to Firebase Auth state
+  useEffect(() => {
+    const unsubscribe = subscribeAuth((nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
+        setWorkspace(loadLocalWorkspace());
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  // When authenticated, initialize user workspace doc & subscribe to user-scoped collections
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const uid = user.uid;
+    let cancelled = false;
+    const unsubs: (() => void)[] = [];
+
+    async function initAndSubscribe() {
+      setCloudLoading(true);
+      const userDocRef = doc(db, 'users', uid);
+      try {
+        const userSnap = await getDoc(userDocRef);
+        if (!userSnap.exists()) {
+          const batch = writeBatch(db);
+          const cleanAccounts = createCleanAccounts(uid);
+          batch.set(userDocRef, {
+            uid,
+            displayName: user?.displayName || 'Account Holder',
+            email: user?.email || 'user@ledgerterminal.app',
+            baseCurrency: 'PHP',
+            seededDemo: false,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          for (const acc of cleanAccounts) {
+            batch.set(doc(db, 'users', uid, 'accounts', acc.id), {
+              ownerId: uid,
+              code: acc.code,
+              name: acc.name,
+              type: acc.type,
+              normalBalance: acc.normalBalance,
+              subtype: acc.subtype,
+              isCash: acc.isCash,
+              isActive: acc.isActive,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          await batch.commit();
+        } else {
+          const data = userSnap.data();
+          if (data?.baseCurrency && !cancelled) {
+            setWorkspace((prev) => ({ ...prev, baseCurrency: data.baseCurrency as CurrencyCode }));
+          }
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+      }
+
+      if (cancelled) return;
+
+      const subscribeSubcollection = <T,>(
+        subName: string,
+        orderField: string,
+        dir: 'asc' | 'desc',
+        apply: (items: T[]) => void,
+      ) => {
+        const path = `users/${uid}/${subName}`;
+        const q = query(
+          collection(db, path),
+          where('ownerId', '==', uid),
+          orderBy(orderField, dir),
+          limit(200),
+        );
+        const unsub = onSnapshot(
+          q,
+          (snap) => {
+            const docs = snap.docs.map((d) => {
+              const raw = d.data();
+              const createdAt =
+                raw.createdAt && typeof raw.createdAt.toDate === 'function'
+                  ? raw.createdAt.toDate().toISOString()
+                  : raw.createdAt;
+              const closedAt =
+                raw.closedAt && typeof raw.closedAt.toDate === 'function'
+                  ? raw.closedAt.toDate().toISOString()
+                  : raw.closedAt;
+              return { ...raw, id: d.id, createdAt, closedAt } as T;
+            });
+            apply(docs);
+          },
+          (error) => {
+            handleFirestoreError(error, OperationType.LIST, path);
+          },
+        );
+        unsubs.push(unsub);
+      };
+
+      subscribeSubcollection<Account>('accounts', 'code', 'asc', (accounts) => {
+        setWorkspace((prev) => ({ ...prev, accounts }));
+      });
+      subscribeSubcollection<JournalEntry>('journalEntries', 'date', 'desc', (journalEntries) => {
+        setWorkspace((prev) => ({ ...prev, journalEntries }));
+      });
+      subscribeSubcollection<Budget>('budgets', 'accountCode', 'asc', (budgets) => {
+        setWorkspace((prev) => ({ ...prev, budgets }));
+      });
+      subscribeSubcollection<ReconciliationItem>(
+        'reconciliationItems',
+        'statementDate',
+        'desc',
+        (reconciliationItems) => {
+          setWorkspace((prev) => ({ ...prev, reconciliationItems }));
+        },
+      );
+      subscribeSubcollection<ClosedPeriod>('closedPeriods', 'period', 'desc', (closedPeriods) => {
+        setWorkspace((prev) => ({ ...prev, closedPeriods }));
+      });
+      subscribeSubcollection<FixedAsset>('fixedAssets', 'purchaseDate', 'desc', (fixedAssets) => {
+        setWorkspace((prev) => ({ ...prev, fixedAssets }));
+      });
+      subscribeSubcollection<InventoryItem>('inventoryItems', 'name', 'asc', (inventoryItems) => {
+        setWorkspace((prev) => ({ ...prev, inventoryItems }));
+      });
+      subscribeSubcollection<AuditLogEntry>('auditLogs', 'sequence', 'asc', (auditLogs) => {
+        setWorkspace((prev) => ({ ...prev, auditLogs }));
+        setCloudLoading(false);
+      });
+    }
+
+    initAndSubscribe();
+
+    return () => {
+      cancelled = true;
+      unsubs.forEach((u) => u());
+    };
+  }, [authReady, user]);
+
+  const ownerId = user?.uid ?? 'local-workspace';
+  const actorEmail = user?.email ?? 'local-user@device';
+
+  const makeNextAuditLog = useCallback(
+    (
+      logs: AuditLogEntry[],
+      action: string,
+      entityType: string,
+      entityId: string,
+      summary: string,
+    ): AuditLogEntry => {
+      const sorted = [...logs].sort((a, b) => a.sequence - b.sequence);
+      const last = sorted[sorted.length - 1];
+      const sequence = last ? last.sequence + 1 : 1;
+      const previousHash = last ? last.checksum : '0000000000000000';
+      const cleanSummary = summary.slice(0, 280);
+      const checksum = computeAuditChecksum(
+        previousHash,
+        sequence,
+        action,
+        entityType,
+        entityId,
+        cleanSummary,
+      );
+      return {
+        id: `log-${String(sequence).padStart(4, '0')}-${Date.now().toString(36)}`,
+        ownerId,
+        sequence,
+        action: action.slice(0, 64),
+        entityType: entityType.slice(0, 48),
+        entityId: entityId.slice(0, 128),
+        summary: cleanSummary,
+        actorEmail: actorEmail.slice(0, 200),
+        previousHash,
+        checksum,
+        createdAt: new Date().toISOString(),
+      };
+    },
+    [ownerId, actorEmail],
+  );
+
+  const commitLocal = useCallback((updater: (prev: WorkspaceState) => WorkspaceState) => {
+    setWorkspace((prev) => {
+      const next = updater(prev);
+      saveLocalWorkspace(next);
+      return next;
+    });
+  }, []);
+
+  const persistAuditLogFirestore = useCallback(
+    async (log: AuditLogEntry) => {
+      if (!user) return;
+      const path = `users/${user.uid}/auditLogs/${log.id}`;
+      try {
+        await setDoc(doc(db, 'users', user.uid, 'auditLogs', log.id), {
+          ownerId: user.uid,
+          sequence: log.sequence,
+          action: log.action,
+          entityType: log.entityType,
+          entityId: log.entityId,
+          summary: log.summary,
+          actorEmail: log.actorEmail,
+          previousHash: log.previousHash,
+          checksum: log.checksum,
+          createdAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, path);
+      }
+    },
+    [user],
+  );
+
+  const isPeriodClosed = useCallback(
+    (period: string) => workspaceRef.current.closedPeriods.some((c) => c.period === period),
+    [],
+  );
+
+  const generateEntryNumber = useCallback((entries: JournalEntry[], period: string) => {
+    const year = period.slice(0, 4);
+    const nextSeq = entries.length + 1001;
+    return `JE-${year}-${nextSeq}`;
+  }, []);
+
+  const createJournalEntry = useCallback(
+    async (input: {
+      date: string;
+      memo: string;
+      reference: string;
+      source: JournalEntry['source'];
+      status: JournalStatus;
+      lines: JournalLine[];
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const period = input.date.slice(0, 7);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+        return { ok: false, error: 'Please pick a valid date (YYYY-MM-DD).' };
+      }
+      if (!input.memo.trim()) {
+        return { ok: false, error: 'Please enter a note or description.' };
+      }
+      if (isPeriodClosed(period)) {
+        return {
+          ok: false,
+          error: `${period} is already closed. Please pick an open month.`,
+        };
+      }
+
+      const validation = validateJournalEntryLines(input.lines, current.accounts, current.baseCurrency);
+      if (!validation.valid) {
+        return { ok: false, error: validation.error ?? 'Please check your entry lines.' };
+      }
+
+      const id = `je-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const entryNumber = generateEntryNumber(current.journalEntries, period);
+      const entry: JournalEntry = {
+        id,
+        ownerId,
+        entryNumber,
+        date: input.date,
+        period,
+        memo: input.memo.trim().slice(0, 240),
+        reference: (input.reference.trim() || entryNumber).slice(0, 64),
+        source: input.source,
+        status: input.status,
+        reconciled: false,
+        totalCents: validation.totalDebitCents,
+        lines: input.lines.map((l) => ({
+          ...l,
+          memo: (l.memo || '').slice(0, 120),
+        })),
+        createdAt: new Date().toISOString(),
+      };
+
+      const actionName = input.status === 'draft' ? 'SAVE_DRAFT' : 'ADD_ENTRY';
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        actionName,
+        'JournalEntry',
+        id,
+        `${input.status === 'draft' ? 'Saved draft' : 'Added'} ${entryNumber} (${input.date}) for ${formatMoney(entry.totalCents, current.baseCurrency)}: ${entry.memo}`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/journalEntries/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'journalEntries', id), {
+            ownerId: user.uid,
+            entryNumber: entry.entryNumber,
+            date: entry.date,
+            period: entry.period,
+            memo: entry.memo,
+            reference: entry.reference,
+            source: entry.source,
+            status: entry.status,
+            reconciled: entry.reconciled,
+            totalCents: entry.totalCents,
+            lines: entry.lines,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          journalEntries: [entry, ...prev.journalEntries],
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const postDraftEntry = useCallback(
+    async (entryId: string): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = current.journalEntries.find((e) => e.id === entryId);
+      if (!target || target.status !== 'draft') {
+        return { ok: false, error: 'Only draft entries can be posted.' };
+      }
+      if (isPeriodClosed(target.period)) {
+        return { ok: false, error: `${target.period} is already closed.` };
+      }
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'POST_DRAFT',
+        'JournalEntry',
+        entryId,
+        `Posted draft ${target.entryNumber} (${formatMoney(target.totalCents, current.baseCurrency)}).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/journalEntries/${entryId}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'journalEntries', entryId), {
+            status: 'posted',
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          journalEntries: prev.journalEntries.map((e) =>
+            e.id === entryId ? { ...e, status: 'posted' } : e,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+      return { ok: true };
+    },
+    [user, isPeriodClosed, makeNextAuditLog, commitLocal],
+  );
+
+  const voidAndReverseEntry = useCallback(
+    async (entryId: string): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = current.journalEntries.find((e) => e.id === entryId);
+      if (!target || target.status !== 'posted') {
+        return { ok: false, error: 'Only posted entries can be undone.' };
+      }
+      if (isPeriodClosed(target.period)) {
+        return { ok: false, error: `${target.period} is closed and cannot be changed.` };
+      }
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'VOID_ENTRY',
+        'JournalEntry',
+        entryId,
+        `Voided ${target.entryNumber} (${formatMoney(target.totalCents, current.baseCurrency)}): ${target.memo}.`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/journalEntries/${entryId}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'journalEntries', entryId), {
+            status: 'voided',
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          journalEntries: prev.journalEntries.map((e) =>
+            e.id === entryId ? { ...e, status: 'voided' as const } : e,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, isPeriodClosed, makeNextAuditLog, commitLocal],
+  );
+
+  const addAccount = useCallback(
+    async (input: {
+      code: string;
+      name: string;
+      type: AccountType;
+      subtype: string;
+      isCash: boolean;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const cleanCode = input.code.trim();
+      const cleanName = input.name.trim();
+      if (!/^\d{4}$/.test(cleanCode)) {
+        return { ok: false, error: 'Account code must be a 4-digit number (e.g. 5070).' };
+      }
+      if (!cleanName) {
+        return { ok: false, error: 'Account name is required.' };
+      }
+      if (current.accounts.some((a) => a.code === cleanCode)) {
+        return { ok: false, error: `Account code ${cleanCode} already exists.` };
+      }
+
+      const id = `acc-${cleanCode}-${Date.now().toString(36).slice(-3)}`;
+      const account: Account = {
+        id,
+        ownerId,
+        code: cleanCode,
+        name: cleanName.slice(0, 80),
+        type: input.type,
+        normalBalance: getNormalBalanceForType(input.type),
+        subtype: (input.subtype.trim() || 'General').slice(0, 40),
+        isCash: input.type === 'asset' ? input.isCash : false,
+        isActive: true,
+      };
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'ADD_ACCOUNT',
+        'Account',
+        id,
+        `Added ${account.type} account ${account.code} - ${account.name}.`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/accounts/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'accounts', id), {
+            ownerId: user.uid,
+            code: account.code,
+            name: account.name,
+            type: account.type,
+            normalBalance: account.normalBalance,
+            subtype: account.subtype,
+            isCash: account.isCash,
+            isActive: account.isActive,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          accounts: [...prev.accounts, account].sort((a, b) => a.code.localeCompare(b.code)),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, makeNextAuditLog, commitLocal],
+  );
+
+  const toggleAccountActive = useCallback(
+    async (accountId: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = current.accounts.find((a) => a.id === accountId);
+      if (!target) return;
+      const nextActive = !target.isActive;
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        nextActive ? 'SHOW_ACCOUNT' : 'HIDE_ACCOUNT',
+        'Account',
+        accountId,
+        `${nextActive ? 'Turned on' : 'Hid'} account ${target.code} - ${target.name}.`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/accounts/${accountId}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'accounts', accountId), {
+            isActive: nextActive,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          accounts: prev.accounts.map((a) => (a.id === accountId ? { ...a, isActive: nextActive } : a)),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, commitLocal],
+  );
+
+  const updateAccountName = useCallback(
+    async (accountId: string, name: string, subtype?: string): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = current.accounts.find((a) => a.id === accountId);
+      if (!target) {
+        return { ok: false, error: 'Account not found.' };
+      }
+      const cleanName = name.trim().slice(0, 80);
+      if (!cleanName) {
+        return { ok: false, error: 'Account name cannot be empty.' };
+      }
+      const cleanSubtype = (subtype !== undefined ? subtype.trim() : target.subtype).slice(0, 40) || target.subtype;
+      if (cleanName === target.name && cleanSubtype === target.subtype) {
+        return { ok: true };
+      }
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'RENAME_ACCOUNT',
+        'Account',
+        accountId,
+        `Renamed account ${target.code} from "${target.name}" to "${cleanName}".`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/accounts/${accountId}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'accounts', accountId), {
+            name: cleanName,
+            subtype: cleanSubtype,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          accounts: prev.accounts.map((a) =>
+            a.id === accountId ? { ...a, name: cleanName, subtype: cleanSubtype } : a,
+          ),
+          budgets: prev.budgets.map((b) =>
+            b.accountId === accountId ? { ...b, accountName: cleanName } : b,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, makeNextAuditLog, commitLocal],
+  );
+
+  const upsertBudget = useCallback(
+    async (input: {
+      period: string;
+      accountId: string;
+      limitCents: number;
+      alertThresholdPct: number;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const acc = current.accounts.find((a) => a.id === input.accountId);
+      if (!acc) return { ok: false, error: 'Selected account not found.' };
+      if (!Number.isInteger(input.limitCents) || input.limitCents < 0) {
+        return { ok: false, error: 'Budget limit must be zero or positive.' };
+      }
+
+      const existing = current.budgets.find(
+        (b) => b.period === input.period && b.accountId === input.accountId,
+      );
+      const id = existing?.id ?? `bud-${input.period}-${acc.code}`;
+      const nextBudget: Budget = {
+        id,
+        ownerId,
+        period: input.period,
+        accountId: acc.id,
+        accountCode: acc.code,
+        accountName: acc.name,
+        limitCents: input.limitCents,
+        alertThresholdPct: Math.min(100, Math.max(10, Math.round(input.alertThresholdPct))),
+      };
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        existing ? 'UPDATE_BUDGET' : 'SET_BUDGET',
+        'Budget',
+        id,
+        `${existing ? 'Updated' : 'Set'} ${input.period} budget for ${acc.code} ${acc.name} to ${formatMoney(input.limitCents, current.baseCurrency)} (warn at ${nextBudget.alertThresholdPct}%).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/budgets/${id}`;
+        try {
+          const batch = writeBatch(db);
+          if (existing) {
+            batch.update(doc(db, 'users', user.uid, 'budgets', id), {
+              limitCents: nextBudget.limitCents,
+              alertThresholdPct: nextBudget.alertThresholdPct,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(doc(db, 'users', user.uid, 'budgets', id), {
+              ownerId: user.uid,
+              period: nextBudget.period,
+              accountId: nextBudget.accountId,
+              accountCode: nextBudget.accountCode,
+              accountName: nextBudget.accountName,
+              limitCents: nextBudget.limitCents,
+              alertThresholdPct: nextBudget.alertThresholdPct,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          budgets: existing
+            ? prev.budgets.map((b) => (b.id === id ? nextBudget : b))
+            : [...prev.budgets, nextBudget],
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+      return { ok: true };
+    },
+    [user, ownerId, makeNextAuditLog, commitLocal],
+  );
+
+  const deleteBudget = useCallback(
+    async (budgetId: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = current.budgets.find((b) => b.id === budgetId);
+      if (!target) return;
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'DELETE_BUDGET',
+        'Budget',
+        budgetId,
+        `Removed ${target.period} budget for ${target.accountCode} ${target.accountName}.`,
+      );
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'budgets', budgetId));
+          await persistAuditLogFirestore(auditLog);
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, `users/${user.uid}/budgets/${budgetId}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          budgets: prev.budgets.filter((b) => b.id !== budgetId),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, persistAuditLogFirestore, commitLocal],
+  );
+
+  const runAutoReconcileAction = useCallback(
+    async (period: string): Promise<{ matchedCount: number }> => {
+      const current = workspaceRef.current;
+      const periodItems = current.reconciliationItems.filter((i) => i.period === period);
+      const suggestions = runAutoReconciliation(periodItems, current.journalEntries);
+      if (suggestions.length === 0) {
+        return { matchedCount: 0 };
+      }
+
+      const suggestionMap = new Map(suggestions.map((s) => [s.itemId, s]));
+      const matchedEntryIds = new Set(suggestions.map((s) => s.matchedEntryId));
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'AUTO_MATCH_BANK',
+        'ReconciliationItem',
+        period,
+        `Matched ${suggestions.length} bank item(s) to your entries for ${period}.`,
+      );
+
+      if (user) {
+        try {
+          const batch = writeBatch(db);
+          for (const s of suggestions) {
+            batch.update(doc(db, 'users', user.uid, 'reconciliationItems', s.itemId), {
+              matchStatus: 'matched',
+              matchedEntryId: s.matchedEntryId,
+              confidence: s.confidence,
+              updatedAt: serverTimestamp(),
+            });
+            batch.update(doc(db, 'users', user.uid, 'journalEntries', s.matchedEntryId), {
+              reconciled: true,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/reconciliationItems`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          reconciliationItems: prev.reconciliationItems.map((item) => {
+            const s = suggestionMap.get(item.id);
+            return s
+              ? {
+                  ...item,
+                  matchStatus: 'matched',
+                  matchedEntryId: s.matchedEntryId,
+                  confidence: s.confidence,
+                }
+              : item;
+          }),
+          journalEntries: prev.journalEntries.map((entry) =>
+            matchedEntryIds.has(entry.id) ? { ...entry, reconciled: true } : entry,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { matchedCount: suggestions.length };
+    },
+    [user, makeNextAuditLog, commitLocal],
+  );
+
+  const createAdjustmentForBankItem = useCallback(
+    async (itemId: string, offsetAccountId: string): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const item = current.reconciliationItems.find((i) => i.id === itemId);
+      const bankAcc = current.accounts.find((a) => a.id === item?.bankAccountId);
+      const offsetAcc = current.accounts.find((a) => a.id === offsetAccountId);
+
+      if (!item || !bankAcc || !offsetAcc) {
+        return { ok: false, error: 'Missing bank item or target account.' };
+      }
+      if (isPeriodClosed(item.period)) {
+        return { ok: false, error: `Period ${item.period} is closed.` };
+      }
+
+      const entryId = `je-adj-${Date.now().toString(36)}`;
+      const entryNumber = generateEntryNumber(current.journalEntries, item.period);
+
+      const lines: JournalLine[] =
+        item.direction === 'outflow'
+          ? [
+              {
+                accountId: offsetAcc.id,
+                accountCode: offsetAcc.code,
+                accountName: offsetAcc.name,
+                debitCents: item.amountCents,
+                creditCents: 0,
+                memo: item.description.slice(0, 120),
+              },
+              {
+                accountId: bankAcc.id,
+                accountCode: bankAcc.code,
+                accountName: bankAcc.name,
+                debitCents: 0,
+                creditCents: item.amountCents,
+                memo: 'Bank statement adjustment',
+              },
+            ]
+          : [
+              {
+                accountId: bankAcc.id,
+                accountCode: bankAcc.code,
+                accountName: bankAcc.name,
+                debitCents: item.amountCents,
+                creditCents: 0,
+                memo: 'Bank statement inflow',
+              },
+              {
+                accountId: offsetAcc.id,
+                accountCode: offsetAcc.code,
+                accountName: offsetAcc.name,
+                debitCents: 0,
+                creditCents: item.amountCents,
+                memo: item.description.slice(0, 120),
+              },
+            ];
+
+      const adjEntry: JournalEntry = {
+        id: entryId,
+        ownerId,
+        entryNumber,
+        date: item.statementDate,
+        period: item.period,
+        memo: `Bank Adjustment: ${item.description}`,
+        reference: `REC-${item.id}`,
+        source: 'reconciliation',
+        status: 'posted',
+        reconciled: true,
+        totalCents: item.amountCents,
+        lines,
+      };
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'BANK_ADJUSTMENT',
+        'JournalEntry',
+        entryId,
+        `Added bank adjustment ${entryNumber} (${formatMoney(item.amountCents, current.baseCurrency)}) for "${item.description}".`,
+      );
+
+      if (user) {
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'journalEntries', entryId), {
+            ownerId: user.uid,
+            entryNumber: adjEntry.entryNumber,
+            date: adjEntry.date,
+            period: adjEntry.period,
+            memo: adjEntry.memo,
+            reference: adjEntry.reference,
+            source: adjEntry.source,
+            status: adjEntry.status,
+            reconciled: adjEntry.reconciled,
+            totalCents: adjEntry.totalCents,
+            lines: adjEntry.lines,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'users', user.uid, 'reconciliationItems', item.id), {
+            matchStatus: 'adjusted',
+            matchedEntryId: entryId,
+            confidence: 100,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}/journalEntries/${entryId}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          journalEntries: [adjEntry, ...prev.journalEntries],
+          reconciliationItems: prev.reconciliationItems.map((i) =>
+            i.id === item.id
+              ? { ...i, matchStatus: 'adjusted', matchedEntryId: entryId, confidence: 100 }
+              : i,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const importBankCsvLines = useCallback(
+    async (csvText: string, bankAccountId: string): Promise<StoreActionResult & { count?: number }> => {
+      const current = workspaceRef.current;
+      const lines = csvText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (lines.length === 0) {
+        return { ok: false, error: 'Paste at least one CSV line (YYYY-MM-DD,Description,Amount).' };
+      }
+
+      const parsedItems: ReconciliationItem[] = [];
+      for (const rawLine of lines) {
+        const parts = rawLine.split(',').map((p) => p.trim());
+        if (parts.length < 3) continue;
+        const [date, desc, amtRaw] = parts;
+        if (date.toLowerCase() === 'date') continue;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+        const amtNum = Number.parseFloat(amtRaw.replace(/[^0-9.-]/g, ''));
+        if (!Number.isFinite(amtNum) || amtNum === 0) continue;
+
+        parsedItems.push({
+          id: `rec-${Date.now().toString(36)}-${parsedItems.length + 1}`,
+          ownerId,
+          period: date.slice(0, 7),
+          bankAccountId,
+          statementDate: date,
+          description: desc.slice(0, 160),
+          amountCents: Math.abs(Math.round(amtNum * 100)),
+          direction: amtNum >= 0 ? 'inflow' : 'outflow',
+          matchStatus: 'unmatched',
+          matchedEntryId: '',
+          confidence: 0,
+        });
+      }
+
+      if (parsedItems.length === 0) {
+        return {
+          ok: false,
+          error: 'No valid rows found. Use this format: 2026-12-09,MERALCO ELECTRIC BILL,-2450.00',
+        };
+      }
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'IMPORT_BANK_CSV',
+        'ReconciliationItem',
+        bankAccountId,
+        `Imported ${parsedItems.length} bank line(s).`,
+      );
+
+      if (user) {
+        try {
+          const batch = writeBatch(db);
+          for (const item of parsedItems) {
+            batch.set(doc(db, 'users', user.uid, 'reconciliationItems', item.id), {
+              ownerId: user.uid,
+              period: item.period,
+              bankAccountId: item.bankAccountId,
+              statementDate: item.statementDate,
+              description: item.description,
+              amountCents: item.amountCents,
+              direction: item.direction,
+              matchStatus: item.matchStatus,
+              matchedEntryId: item.matchedEntryId,
+              confidence: item.confidence,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, `users/${user.uid}/reconciliationItems`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          reconciliationItems: [...parsedItems, ...prev.reconciliationItems],
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true, count: parsedItems.length };
+    },
+    [user, ownerId, makeNextAuditLog, commitLocal],
+  );
+
+  const closeAccountingPeriod = useCallback(
+    async (period: string): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      if (isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed.` };
+      }
+      const hasDrafts = current.journalEntries.some((e) => e.period === period && e.status === 'draft');
+      if (hasDrafts) {
+        return {
+          ok: false,
+          error: `Please post or remove all draft entries in ${period} before closing the month.`,
+        };
+      }
+      const retainedAcc =
+        current.accounts.find((a) => a.code === '3020') ??
+        current.accounts.find((a) => a.type === 'equity');
+      if (!retainedAcc) {
+        return { ok: false, error: 'No Saved Earnings account found.' };
+      }
+
+      const entryNumber = generateEntryNumber(current.journalEntries, period);
+      const { entry, netIncomeCents } = buildClosingEntry(
+        current.accounts,
+        current.journalEntries,
+        period,
+        retainedAcc.id,
+        entryNumber,
+        ownerId,
+      );
+
+      if (!entry) {
+        return { ok: false, error: `Nothing to close in ${period} yet. Add some income or expenses first.` };
+      }
+
+      const closedRecord: ClosedPeriod = {
+        id: period,
+        ownerId,
+        period,
+        closingEntryId: entry.id,
+        netIncomeCents,
+        closedAt: new Date().toISOString(),
+      };
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'CLOSE_MONTH',
+        'ClosedPeriod',
+        period,
+        `Closed ${period}; moved ${formatMoney(netIncomeCents, current.baseCurrency)} to ${retainedAcc.name} (${entry.entryNumber}).`,
+      );
+
+      if (user) {
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'journalEntries', entry.id), {
+            ownerId: user.uid,
+            entryNumber: entry.entryNumber,
+            date: entry.date,
+            period: entry.period,
+            memo: entry.memo,
+            reference: entry.reference,
+            source: entry.source,
+            status: entry.status,
+            reconciled: entry.reconciled,
+            totalCents: entry.totalCents,
+            lines: entry.lines,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'closedPeriods', period), {
+            ownerId: user.uid,
+            period,
+            closingEntryId: entry.id,
+            netIncomeCents,
+            closedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, `users/${user.uid}/closedPeriods/${period}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          journalEntries: [entry, ...prev.journalEntries],
+          closedPeriods: [closedRecord, ...prev.closedPeriods],
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const recordReportExport = useCallback(
+    async (reportName: string, format: string, period: string) => {
+      const current = workspaceRef.current;
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'DOWNLOAD_REPORT',
+        'Report',
+        `${reportName}-${period}`,
+        `Downloaded ${reportName} (${format}) for ${period}.`,
+      );
+      if (user) {
+        await persistAuditLogFirestore(auditLog);
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, persistAuditLogFirestore, commitLocal],
+  );
+
+  const setCurrency = useCallback(
+    async (currency: CurrencyCode) => {
+      const current = workspaceRef.current;
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'CHANGE_CURRENCY',
+        'UserWorkspace',
+        ownerId,
+        `Changed currency to ${currency}.`,
+      );
+      if (user) {
+        try {
+          await updateDoc(doc(db, 'users', user.uid), {
+            baseCurrency: currency,
+            updatedAt: serverTimestamp(),
+          });
+          await persistAuditLogFirestore(auditLog);
+          setWorkspace((prev) => ({ ...prev, baseCurrency: currency }));
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          baseCurrency: currency,
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, ownerId, makeNextAuditLog, persistAuditLogFirestore, commitLocal],
+  );
+
+  const addFixedAsset = useCallback(
+    async (input: {
+      name: string;
+      category: string;
+      purchaseDate: string;
+      costCents: number;
+      usefulLifeMonths: number;
+      salvageValueCents: number;
+      notes: string;
+      alsoPostEntry?: boolean;
+      fundingAccountId?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const cleanName = input.name.trim().slice(0, 100);
+      const cleanCategory = (input.category.trim() || 'Equipment').slice(0, 48);
+      if (!cleanName) {
+        return { ok: false, error: 'Please enter the asset name.' };
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.purchaseDate)) {
+        return { ok: false, error: 'Please pick a valid purchase date (YYYY-MM-DD).' };
+      }
+      if (!Number.isInteger(input.costCents) || input.costCents <= 0) {
+        return { ok: false, error: 'Purchase cost must be greater than zero.' };
+      }
+      const usefulLife = Math.min(600, Math.max(1, Math.round(input.usefulLifeMonths || 36)));
+      const salvage = Math.min(input.costCents, Math.max(0, Math.round(input.salvageValueCents || 0)));
+
+      const id = `fa-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const asset: FixedAsset = {
+        id,
+        ownerId,
+        name: cleanName,
+        category: cleanCategory,
+        purchaseDate: input.purchaseDate,
+        costCents: input.costCents,
+        usefulLifeMonths: usefulLife,
+        salvageValueCents: salvage,
+        accumulatedDepCents: 0,
+        status: 'active',
+        notes: input.notes.trim().slice(0, 200),
+      };
+
+      const fixedAssetAcc =
+        current.accounts.find((a) => a.code === '1500') ??
+        current.accounts.find((a) => a.type === 'asset' && !a.isCash);
+      const fundingAcc = current.accounts.find((a) => a.id === input.fundingAccountId);
+      const period = input.purchaseDate.slice(0, 7);
+
+      if (input.alsoPostEntry && isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Uncheck book entry or pick an open date.` };
+      }
+
+      const journalEntry: JournalEntry | null =
+        input.alsoPostEntry && fixedAssetAcc && fundingAcc
+          ? {
+              id: `je-fa-${Date.now().toString(36)}`,
+              ownerId,
+              entryNumber: generateEntryNumber(current.journalEntries, period),
+              date: input.purchaseDate,
+              period,
+              memo: `Fixed Asset: ${cleanName}`,
+              reference: id.toUpperCase(),
+              source: 'asset_purchase',
+              status: 'posted',
+              reconciled: false,
+              totalCents: input.costCents,
+              lines: [
+                {
+                  accountId: fixedAssetAcc.id,
+                  accountCode: fixedAssetAcc.code,
+                  accountName: fixedAssetAcc.name,
+                  debitCents: input.costCents,
+                  creditCents: 0,
+                  memo: cleanName.slice(0, 120),
+                },
+                {
+                  accountId: fundingAcc.id,
+                  accountCode: fundingAcc.code,
+                  accountName: fundingAcc.name,
+                  debitCents: 0,
+                  creditCents: input.costCents,
+                  memo: `Paid via ${fundingAcc.name}`.slice(0, 120),
+                },
+              ],
+            }
+          : null;
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'ADD_FIXED_ASSET',
+        'FixedAsset',
+        id,
+        `Added fixed asset "${cleanName}" (${formatMoney(input.costCents, current.baseCurrency)}).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/fixedAssets/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'fixedAssets', id), {
+            ownerId: user.uid,
+            name: asset.name,
+            category: asset.category,
+            purchaseDate: asset.purchaseDate,
+            costCents: asset.costCents,
+            usefulLifeMonths: asset.usefulLifeMonths,
+            salvageValueCents: asset.salvageValueCents,
+            accumulatedDepCents: asset.accumulatedDepCents,
+            status: asset.status,
+            notes: asset.notes,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          if (journalEntry) {
+            batch.set(doc(db, 'users', user.uid, 'journalEntries', journalEntry.id), {
+              ownerId: user.uid,
+              entryNumber: journalEntry.entryNumber,
+              date: journalEntry.date,
+              period: journalEntry.period,
+              memo: journalEntry.memo,
+              reference: journalEntry.reference,
+              source: journalEntry.source,
+              status: journalEntry.status,
+              reconciled: journalEntry.reconciled,
+              totalCents: journalEntry.totalCents,
+              lines: journalEntry.lines,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          fixedAssets: [asset, ...prev.fixedAssets],
+          journalEntries: journalEntry ? [journalEntry, ...prev.journalEntries] : prev.journalEntries,
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const updateFixedAsset = useCallback(
+    async (
+      assetId: string,
+      patch: { accumulatedDepCents?: number; status?: FixedAssetStatus; notes?: string },
+    ): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = current.fixedAssets.find((a) => a.id === assetId);
+      if (!target) return;
+
+      const nextDep =
+        patch.accumulatedDepCents !== undefined
+          ? Math.min(target.costCents, Math.max(0, Math.round(patch.accumulatedDepCents)))
+          : target.accumulatedDepCents;
+      const nextStatus = patch.status ?? target.status;
+      const nextNotes = (patch.notes !== undefined ? patch.notes : target.notes).slice(0, 200);
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'UPDATE_FIXED_ASSET',
+        'FixedAsset',
+        assetId,
+        `Updated fixed asset "${target.name}" (status: ${nextStatus}, depreciation: ${formatMoney(nextDep, current.baseCurrency)}).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/fixedAssets/${assetId}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'fixedAssets', assetId), {
+            accumulatedDepCents: nextDep,
+            status: nextStatus,
+            notes: nextNotes,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          fixedAssets: prev.fixedAssets.map((a) =>
+            a.id === assetId
+              ? { ...a, accumulatedDepCents: nextDep, status: nextStatus, notes: nextNotes }
+              : a,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, commitLocal],
+  );
+
+  const deleteFixedAsset = useCallback(
+    async (assetId: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = current.fixedAssets.find((a) => a.id === assetId);
+      if (!target) return;
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'DELETE_FIXED_ASSET',
+        'FixedAsset',
+        assetId,
+        `Removed fixed asset "${target.name}".`,
+      );
+
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'fixedAssets', assetId));
+          await persistAuditLogFirestore(auditLog);
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, `users/${user.uid}/fixedAssets/${assetId}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          fixedAssets: prev.fixedAssets.filter((a) => a.id !== assetId),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, persistAuditLogFirestore, commitLocal],
+  );
+
+  const addInventoryItem = useCallback(
+    async (input: {
+      sku: string;
+      name: string;
+      unit: string;
+      quantity: number;
+      reorderLevel: number;
+      unitCostCents: number;
+      countedDate: string;
+      alsoPostEntry?: boolean;
+      fundingAccountId?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const cleanName = input.name.trim().slice(0, 100);
+      const cleanUnit = (input.unit.trim() || 'pcs').slice(0, 24);
+      const cleanSku = input.sku.trim().slice(0, 32);
+      if (!cleanName) {
+        return { ok: false, error: 'Please enter the item name.' };
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.countedDate)) {
+        return { ok: false, error: 'Please pick a valid count date (YYYY-MM-DD).' };
+      }
+      const qty = Math.max(0, Number(input.quantity) || 0);
+      const reorder = Math.max(0, Number(input.reorderLevel) || 0);
+      const unitCost = Math.max(0, Math.round(input.unitCostCents || 0));
+
+      const id = `inv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const item: InventoryItem = {
+        id,
+        ownerId,
+        sku: cleanSku,
+        name: cleanName,
+        unit: cleanUnit,
+        quantity: qty,
+        reorderLevel: reorder,
+        unitCostCents: unitCost,
+        lastCountedDate: input.countedDate,
+      };
+
+      const totalValueCents = Math.round(qty * unitCost);
+      const inventoryAcc =
+        current.accounts.find((a) => a.code === '1300') ??
+        current.accounts.find((a) => a.type === 'asset' && !a.isCash);
+      const fundingAcc = current.accounts.find((a) => a.id === input.fundingAccountId);
+      const period = input.countedDate.slice(0, 7);
+
+      if (input.alsoPostEntry && totalValueCents > 0 && isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Uncheck book entry or pick an open date.` };
+      }
+
+      const journalEntry: JournalEntry | null =
+        input.alsoPostEntry && totalValueCents > 0 && inventoryAcc && fundingAcc
+          ? {
+              id: `je-inv-${Date.now().toString(36)}`,
+              ownerId,
+              entryNumber: generateEntryNumber(current.journalEntries, period),
+              date: input.countedDate,
+              period,
+              memo: `Inventory Added: ${cleanName} (${qty} ${cleanUnit})`,
+              reference: cleanSku || id.toUpperCase(),
+              source: 'inventory_adjust',
+              status: 'posted',
+              reconciled: false,
+              totalCents: totalValueCents,
+              lines: [
+                {
+                  accountId: inventoryAcc.id,
+                  accountCode: inventoryAcc.code,
+                  accountName: inventoryAcc.name,
+                  debitCents: totalValueCents,
+                  creditCents: 0,
+                  memo: `${qty} ${cleanUnit} @ ${formatMoney(unitCost, current.baseCurrency)}`.slice(0, 120),
+                },
+                {
+                  accountId: fundingAcc.id,
+                  accountCode: fundingAcc.code,
+                  accountName: fundingAcc.name,
+                  debitCents: 0,
+                  creditCents: totalValueCents,
+                  memo: `Paid / funded via ${fundingAcc.name}`.slice(0, 120),
+                },
+              ],
+            }
+          : null;
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'ADD_INVENTORY_ITEM',
+        'InventoryItem',
+        id,
+        `Added inventory "${cleanName}" (${qty} ${cleanUnit} @ ${formatMoney(unitCost, current.baseCurrency)}).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/inventoryItems/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'inventoryItems', id), {
+            ownerId: user.uid,
+            sku: item.sku,
+            name: item.name,
+            unit: item.unit,
+            quantity: item.quantity,
+            reorderLevel: item.reorderLevel,
+            unitCostCents: item.unitCostCents,
+            lastCountedDate: item.lastCountedDate,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          if (journalEntry) {
+            batch.set(doc(db, 'users', user.uid, 'journalEntries', journalEntry.id), {
+              ownerId: user.uid,
+              entryNumber: journalEntry.entryNumber,
+              date: journalEntry.date,
+              period: journalEntry.period,
+              memo: journalEntry.memo,
+              reference: journalEntry.reference,
+              source: journalEntry.source,
+              status: journalEntry.status,
+              reconciled: journalEntry.reconciled,
+              totalCents: journalEntry.totalCents,
+              lines: journalEntry.lines,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          inventoryItems: [...prev.inventoryItems, item].sort((a, b) => a.name.localeCompare(b.name)),
+          journalEntries: journalEntry ? [journalEntry, ...prev.journalEntries] : prev.journalEntries,
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const updateInventoryCount = useCallback(
+    async (
+      itemId: string,
+      newQuantity: number,
+      countedDate: string,
+      reason = 'Physical count',
+    ): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = current.inventoryItems.find((i) => i.id === itemId);
+      if (!target) return { ok: false, error: 'Inventory item not found.' };
+      const qty = Math.max(0, Math.round(newQuantity * 100) / 100);
+      const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(countedDate)
+        ? countedDate
+        : target.lastCountedDate;
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'UPDATE_STOCK_COUNT',
+        'InventoryItem',
+        itemId,
+        `Updated count for "${target.name}" from ${target.quantity} to ${qty} ${target.unit} (${reason}).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/inventoryItems/${itemId}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'inventoryItems', itemId), {
+            quantity: qty,
+            lastCountedDate: cleanDate,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          inventoryItems: prev.inventoryItems.map((i) =>
+            i.id === itemId ? { ...i, quantity: qty, lastCountedDate: cleanDate } : i,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+      return { ok: true };
+    },
+    [user, makeNextAuditLog, commitLocal],
+  );
+
+  const deleteInventoryItem = useCallback(
+    async (itemId: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = current.inventoryItems.find((i) => i.id === itemId);
+      if (!target) return;
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'DELETE_INVENTORY_ITEM',
+        'InventoryItem',
+        itemId,
+        `Removed inventory item "${target.name}".`,
+      );
+
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'inventoryItems', itemId));
+          await persistAuditLogFirestore(auditLog);
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, `users/${user.uid}/inventoryItems/${itemId}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          inventoryItems: prev.inventoryItems.filter((i) => i.id !== itemId),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, persistAuditLogFirestore, commitLocal],
+  );
+
+  const syncInventoryToLedger = useCallback(
+    async (date: string, offsetAccountId: string, diffCents: number): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      if (diffCents === 0) return { ok: true };
+      const period = date.slice(0, 7);
+      if (isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed.` };
+      }
+      const inventoryAcc = current.accounts.find((a) => a.code === '1300');
+      const offsetAcc = current.accounts.find((a) => a.id === offsetAccountId);
+      if (!inventoryAcc || !offsetAcc) {
+        return { ok: false, error: 'Inventory or offset account not found.' };
+      }
+
+      const absCents = Math.abs(diffCents);
+      const isIncrease = diffCents > 0;
+      const lines: JournalLine[] = isIncrease
+        ? [
+            {
+              accountId: inventoryAcc.id,
+              accountCode: inventoryAcc.code,
+              accountName: inventoryAcc.name,
+              debitCents: absCents,
+              creditCents: 0,
+              memo: 'Inventory count adjustment up',
+            },
+            {
+              accountId: offsetAcc.id,
+              accountCode: offsetAcc.code,
+              accountName: offsetAcc.name,
+              debitCents: 0,
+              creditCents: absCents,
+              memo: 'Stock count adjustment',
+            },
+          ]
+        : [
+            {
+              accountId: offsetAcc.id,
+              accountCode: offsetAcc.code,
+              accountName: offsetAcc.name,
+              debitCents: absCents,
+              creditCents: 0,
+              memo: 'Items sold / used per stock count',
+            },
+            {
+              accountId: inventoryAcc.id,
+              accountCode: inventoryAcc.code,
+              accountName: inventoryAcc.name,
+              debitCents: 0,
+              creditCents: absCents,
+              memo: 'Inventory count adjustment down',
+            },
+          ];
+
+      return createJournalEntry({
+        date,
+        memo: `Stock Count Sync (${isIncrease ? 'Increase' : 'Sold / Used'})`,
+        reference: `INV-${period}`,
+        source: 'inventory_adjust',
+        status: 'posted',
+        lines,
+      });
+    },
+    [isPeriodClosed, createJournalEntry],
+  );
+
+  const loginWithGoogle = useCallback(async () => {
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Google Sign-In failed.');
+    }
+  }, []);
+
+  const logout = useCallback(async () => {
+    setAuthError(null);
+    await signOutUser();
+  }, []);
+
+  const clearAllData = useCallback(() => {
+    if (user) return;
+    const fresh = createFreshWorkspace();
+    saveLocalWorkspace(fresh);
+    setWorkspace(fresh);
+  }, [user]);
+
+  return {
+    authReady,
+    user,
+    cloudLoading,
+    authError,
+    workspace,
+    isPeriodClosed,
+    createJournalEntry,
+    postDraftEntry,
+    voidAndReverseEntry,
+    addAccount,
+    updateAccountName,
+    toggleAccountActive,
+    upsertBudget,
+    deleteBudget,
+    runAutoReconcileAction,
+    createAdjustmentForBankItem,
+    importBankCsvLines,
+    closeAccountingPeriod,
+    recordReportExport,
+    setCurrency,
+    addFixedAsset,
+    updateFixedAsset,
+    deleteFixedAsset,
+    addInventoryItem,
+    updateInventoryCount,
+    deleteInventoryItem,
+    syncInventoryToLedger,
+    loginWithGoogle,
+    logout,
+    clearAllData,
+  };
+}

@@ -1,0 +1,6 @@
+{
+  "name": "LedgerTerminal",
+  "description": "Double-entry accounting, expense tracking, monthly budgeting, automated reconciliation, real-time financial statements, and immutable audit logging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
