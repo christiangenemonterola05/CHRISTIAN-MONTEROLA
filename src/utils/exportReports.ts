@@ -1,4 +1,165 @@
-import { buildCsvString } from '../accounting/engine';
+import { buildCsvString, formatMoney, formatPeriodLabel } from '../accounting/engine';
+import type {
+  BalanceSheetReport,
+  CashFlowReport,
+  CurrencyCode,
+  IncomeStatementReport,
+  TrialBalanceReport,
+} from '../accounting/types';
+
+export type StatementTab = 'pnl' | 'balance_sheet' | 'trial_balance' | 'cash_flow';
+
+export interface HtmlReportSection {
+  heading: string;
+  headers: string[];
+  rows: (string | number)[][];
+}
+
+export interface StatementHtmlReportSpec {
+  filename: string;
+  title: string;
+  subtitle: string;
+  recordName: string;
+  sections: HtmlReportSection[];
+}
+
+export function buildStatementReportSpec(params: {
+  tab: StatementTab;
+  period: string;
+  currency: CurrencyCode;
+  isPeriodClosed: boolean;
+  pnl: IncomeStatementReport;
+  balanceSheet: BalanceSheetReport;
+  trialBalance: TrialBalanceReport;
+  cashFlow: CashFlowReport;
+}): StatementHtmlReportSpec {
+  const { tab, period, currency, isPeriodClosed, pnl, balanceSheet, trialBalance, cashFlow } = params;
+  const periodLabel = formatPeriodLabel(period);
+  const subtitle = `Currency: ${currency} · Month Status: ${isPeriodClosed ? 'Closed & Locked' : 'Open'}`;
+
+  if (tab === 'pnl') {
+    return {
+      filename: `GitBooks_IncomeExpenses_${period}.html`,
+      title: `Income & Expenses — ${periodLabel}`,
+      subtitle,
+      recordName: 'Income & Expenses',
+      sections: [
+        {
+          heading: 'Income',
+          headers: ['Account', 'Amount'],
+          rows: [
+            ...pnl.revenueLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(l.amountCents, currency)]),
+            ['Total Income', formatMoney(pnl.totalRevenueCents, currency)],
+          ],
+        },
+        {
+          heading: 'Expenses',
+          headers: ['Account', 'Amount'],
+          rows: [
+            ...pnl.expenseLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(l.amountCents, currency)]),
+            ['Total Expenses', formatMoney(pnl.totalExpenseCents, currency)],
+          ],
+        },
+        {
+          heading: 'Summary',
+          headers: ['Item', 'Amount'],
+          rows: [['Net Profit / Loss', formatMoney(pnl.netIncomeCents, currency, true)]],
+        },
+      ],
+    };
+  }
+
+  if (tab === 'balance_sheet') {
+    return {
+      filename: `GitBooks_BalanceSheet_${period}.html`,
+      title: `Balance Sheet — ${periodLabel}`,
+      subtitle: `${subtitle} · ${balanceSheet.isBalanced ? 'Balanced' : 'Out of Balance'}`,
+      recordName: 'Balance Sheet',
+      sections: [
+        {
+          heading: 'Assets (What You Own)',
+          headers: ['Account', 'Balance'],
+          rows: [
+            ...balanceSheet.assetLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(l.amountCents, currency)]),
+            ['Total Assets', formatMoney(balanceSheet.totalAssetsCents, currency)],
+          ],
+        },
+        {
+          heading: 'Liabilities (What You Owe)',
+          headers: ['Account', 'Balance'],
+          rows: [
+            ...balanceSheet.liabilityLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(l.amountCents, currency)]),
+            ['Total Liabilities', formatMoney(balanceSheet.totalLiabilitiesCents, currency)],
+          ],
+        },
+        {
+          heading: 'Equity (Net Worth)',
+          headers: ['Account', 'Balance'],
+          rows: [
+            ...balanceSheet.equityLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(l.amountCents, currency)]),
+            ['Open Month Net Profit / Loss', formatMoney(balanceSheet.currentNetIncomeCents, currency)],
+            [
+              'Total Liabilities & Equity',
+              formatMoney(balanceSheet.totalLiabilitiesCents + balanceSheet.totalEquityCents, currency),
+            ],
+          ],
+        },
+      ],
+    };
+  }
+
+  if (tab === 'trial_balance') {
+    return {
+      filename: `GitBooks_TrialBalance_${period}.html`,
+      title: `Trial Balance — ${periodLabel}`,
+      subtitle: `${subtitle} · ${trialBalance.isBalanced ? 'Debits Match Credits' : 'Out of Balance'}`,
+      recordName: 'Trial Balance',
+      sections: [
+        {
+          heading: 'All Accounts Summary',
+          headers: ['Code', 'Account Name', 'Type', 'Debit Balance', 'Credit Balance'],
+          rows: [
+            ...trialBalance.rows.map((r) => [
+              r.code,
+              r.name,
+              r.type,
+              r.debitBalanceCents > 0 ? formatMoney(r.debitBalanceCents, currency) : '—',
+              r.creditBalanceCents > 0 ? formatMoney(r.creditBalanceCents, currency) : '—',
+            ]),
+            [
+              '',
+              'Trial Balance Totals',
+              '',
+              formatMoney(trialBalance.totalDebitsCents, currency),
+              formatMoney(trialBalance.totalCreditsCents, currency),
+            ],
+          ],
+        },
+      ],
+    };
+  }
+
+  return {
+    filename: `GitBooks_CashFlow_${period}.html`,
+    title: `Cash Flow — ${periodLabel}`,
+    subtitle,
+    recordName: 'Cash Flow',
+    sections: [
+      {
+        heading: 'Cash Moving In and Out',
+        headers: ['Category', 'Amount'],
+        rows: [
+          ['Day-to-Day Cash (Income & Expenses)', formatMoney(cashFlow.operatingCents, currency, true)],
+          ['Buying / Selling Assets', formatMoney(cashFlow.investingCents, currency, true)],
+          ['Starting Balance / Transfers', formatMoney(cashFlow.financingCents, currency, true)],
+          ['Net Cash Change', formatMoney(cashFlow.netCashChangeCents, currency, true)],
+          ['Starting Cash', formatMoney(cashFlow.beginningCashCents, currency)],
+          ['Ending Cash', formatMoney(cashFlow.endingCashCents, currency)],
+        ],
+      },
+    ],
+  };
+}
 
 function triggerDownload(filename: string, content: string, mimeType: string): void {
   const blob = new Blob([content], { type: mimeType });
@@ -30,13 +191,16 @@ export function downloadHtmlStatementReport(
   filename: string,
   title: string,
   subtitle: string,
-  sections: { heading: string; headers: string[]; rows: (string | number)[][] }[],
+  sections: HtmlReportSection[],
 ): void {
   const escapeHtml = (val: string | number) =>
     String(val)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
+
+  const isRightAlignedHeader = (header: string, idx: number, total: number) =>
+    idx === total - 1 || /amount|balance/i.test(header);
 
   const sectionMarkup = sections
     .map(
@@ -49,7 +213,7 @@ export function downloadHtmlStatementReport(
               ${sec.headers
                 .map(
                   (h, idx) =>
-                    `<th style="text-align:${idx === sec.headers.length - 1 ? 'right' : 'left'};padding:8px 10px;border-bottom:2px solid #94a3b8;color:#334155;">${escapeHtml(h)}</th>`,
+                    `<th style="text-align:${isRightAlignedHeader(h, idx, sec.headers.length) ? 'right' : 'left'};padding:8px 10px;border-bottom:2px solid #94a3b8;color:#334155;">${escapeHtml(h)}</th>`,
                 )
                 .join('')}
             </tr>
@@ -62,7 +226,7 @@ export function downloadHtmlStatementReport(
                 ${r
                   .map(
                     (cell, idx) =>
-                      `<td style="text-align:${idx === r.length - 1 ? 'right' : 'left'};padding:7px 10px;border-bottom:1px solid #e2e8f0;font-variant-numeric:tabular-nums;">${escapeHtml(cell)}</td>`,
+                      `<td style="text-align:${isRightAlignedHeader(sec.headers[idx] ?? '', idx, sec.headers.length) ? 'right' : 'left'};padding:7px 10px;border-bottom:1px solid #e2e8f0;font-variant-numeric:tabular-nums;">${escapeHtml(cell)}</td>`,
                   )
                   .join('')}
               </tr>`,

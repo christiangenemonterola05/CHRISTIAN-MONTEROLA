@@ -1,0 +1,153 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildStatementReportSpec } from './exportReports';
+import type {
+  BalanceSheetReport,
+  CashFlowReport,
+  IncomeStatementReport,
+  TrialBalanceReport,
+} from '../accounting/types';
+
+const pnl: IncomeStatementReport = {
+  period: '2026-12',
+  revenueLines: [{ accountId: 'r1', code: '4010', name: 'Salary', subtype: 'income', amountCents: 5000000 }],
+  expenseLines: [{ accountId: 'e1', code: '5010', name: 'Food', subtype: 'expense', amountCents: 1200000 }],
+  totalRevenueCents: 5000000,
+  totalExpenseCents: 1200000,
+  netIncomeCents: 3800000,
+  savingsRatePct: 76,
+};
+
+const balanceSheet: BalanceSheetReport = {
+  period: '2026-12',
+  assetLines: [{ accountId: 'a1', code: '1010', name: 'Cash', subtype: 'cash', amountCents: 4000000 }],
+  liabilityLines: [{ accountId: 'l1', code: '2010', name: 'Credit Card', subtype: 'payable', amountCents: 200000 }],
+  equityLines: [],
+  currentNetIncomeCents: 3800000,
+  totalAssetsCents: 4000000,
+  totalLiabilitiesCents: 200000,
+  totalEquityCents: 3800000,
+  isBalanced: true,
+  varianceCents: 0,
+};
+
+const trialBalance: TrialBalanceReport = {
+  rows: [
+    {
+      accountId: 'a1',
+      code: '1010',
+      name: 'Cash',
+      type: 'asset',
+      normalBalance: 'debit',
+      debitTotalCents: 5000000,
+      creditTotalCents: 1000000,
+      debitBalanceCents: 4000000,
+      creditBalanceCents: 0,
+      netBalanceCents: 4000000,
+    },
+  ],
+  totalDebitsCents: 4000000,
+  totalCreditsCents: 4000000,
+  isBalanced: true,
+  differenceCents: 0,
+};
+
+const cashFlow: CashFlowReport = {
+  period: '2026-12',
+  operatingCents: 3800000,
+  investingCents: -500000,
+  financingCents: 100000,
+  netCashChangeCents: 3400000,
+  beginningCashCents: 600000,
+  endingCashCents: 4000000,
+};
+
+test('buildStatementReportSpec exports only Cash Flow when cash_flow tab is active', () => {
+  const spec = buildStatementReportSpec({
+    tab: 'cash_flow',
+    period: '2026-12',
+    currency: 'PHP',
+    isPeriodClosed: false,
+    pnl,
+    balanceSheet,
+    trialBalance,
+    cashFlow,
+  });
+
+  assert.equal(spec.filename, 'GitBooks_CashFlow_2026-12.html');
+  assert.match(spec.title, /^Cash Flow/);
+  assert.equal(spec.recordName, 'Cash Flow');
+  assert.equal(spec.sections.length, 1);
+  assert.equal(spec.sections[0].heading, 'Cash Moving In and Out');
+  assert.deepEqual(
+    spec.sections[0].rows.map((r) => r[0]),
+    [
+      'Day-to-Day Cash (Income & Expenses)',
+      'Buying / Selling Assets',
+      'Starting Balance / Transfers',
+      'Net Cash Change',
+      'Starting Cash',
+      'Ending Cash',
+    ],
+  );
+});
+
+test('buildStatementReportSpec exports Trial Balance when trial_balance tab is active', () => {
+  const spec = buildStatementReportSpec({
+    tab: 'trial_balance',
+    period: '2026-12',
+    currency: 'PHP',
+    isPeriodClosed: true,
+    pnl,
+    balanceSheet,
+    trialBalance,
+    cashFlow,
+  });
+
+  assert.equal(spec.filename, 'GitBooks_TrialBalance_2026-12.html');
+  assert.match(spec.title, /^Trial Balance/);
+  assert.equal(spec.sections.length, 1);
+  assert.deepEqual(spec.sections[0].headers, [
+    'Code',
+    'Account Name',
+    'Type',
+    'Debit Balance',
+    'Credit Balance',
+  ]);
+  assert.equal(spec.sections[0].rows.length, 2);
+  assert.equal(spec.sections[0].rows[1][1], 'Trial Balance Totals');
+});
+
+test('buildStatementReportSpec exports Income & Expenses and Balance Sheet for their respective tabs', () => {
+  const pnlSpec = buildStatementReportSpec({
+    tab: 'pnl',
+    period: '2026-12',
+    currency: 'PHP',
+    isPeriodClosed: false,
+    pnl,
+    balanceSheet,
+    trialBalance,
+    cashFlow,
+  });
+  assert.equal(pnlSpec.filename, 'GitBooks_IncomeExpenses_2026-12.html');
+  assert.deepEqual(
+    pnlSpec.sections.map((s) => s.heading),
+    ['Income', 'Expenses', 'Summary'],
+  );
+
+  const bsSpec = buildStatementReportSpec({
+    tab: 'balance_sheet',
+    period: '2026-12',
+    currency: 'PHP',
+    isPeriodClosed: false,
+    pnl,
+    balanceSheet,
+    trialBalance,
+    cashFlow,
+  });
+  assert.equal(bsSpec.filename, 'GitBooks_BalanceSheet_2026-12.html');
+  assert.deepEqual(
+    bsSpec.sections.map((s) => s.heading),
+    ['Assets (What You Own)', 'Liabilities (What You Owe)', 'Equity (Net Worth)'],
+  );
+});

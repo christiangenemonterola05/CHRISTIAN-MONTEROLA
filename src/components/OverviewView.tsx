@@ -22,8 +22,7 @@ export type WorkspaceTab =
   | 'assets'
   | 'budgets'
   | 'reconciliation'
-  | 'statements'
-  | 'audit';
+  | 'statements';
 
 interface OverviewViewProps {
   period: string;

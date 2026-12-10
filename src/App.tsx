@@ -14,7 +14,6 @@ import {
   PieChart,
   Plus,
   RotateCcw,
-  Shield,
   Upload,
   X,
 } from 'lucide-react';
@@ -30,7 +29,6 @@ import {
 } from './accounting/engine';
 import type { CurrencyCode } from './accounting/types';
 import { AssetsInventoryView } from './components/AssetsInventoryView';
-import { AuditLogView } from './components/AuditLogView';
 import { BudgetsView } from './components/BudgetsView';
 import { ChartOfAccountsView } from './components/ChartOfAccountsView';
 import { LedgerView } from './components/LedgerView';
@@ -59,7 +57,6 @@ const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof LayoutDashboard
   { id: 'budgets', label: 'Budgets', icon: PieChart },
   { id: 'reconciliation', label: 'Reconciliation', icon: CheckSquare },
   { id: 'statements', label: 'Reports', icon: FileSpreadsheet },
-  { id: 'audit', label: 'Audit Log', icon: Shield },
 ];
 
 export default function App() {
@@ -638,14 +635,6 @@ export default function App() {
               cashFlow={cashFlow}
               onClosePeriod={closeAccountingPeriod}
               onRecordExport={recordReportExport}
-            />
-          )}
-
-          {activeTab === 'audit' && (
-            <AuditLogView
-              logs={workspace.auditLogs}
-              onRecordExport={recordReportExport}
-              activePeriod={activePeriod}
             />
           )}
         </main>

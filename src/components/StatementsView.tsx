@@ -10,9 +10,11 @@ import type {
 } from '../accounting/types';
 import type { StoreActionResult } from '../state/useLedgerStore';
 import {
+  buildStatementReportSpec,
   downloadCsvReport,
   downloadHtmlStatementReport,
   downloadJsonReport,
+  type StatementTab,
 } from '../utils/exportReports';
 
 interface StatementsViewProps {
@@ -26,8 +28,6 @@ interface StatementsViewProps {
   onClosePeriod: (period: string) => Promise<StoreActionResult>;
   onRecordExport: (reportName: string, format: string, period: string) => Promise<void>;
 }
-
-type StatementTab = 'pnl' | 'balance_sheet' | 'trial_balance' | 'cash_flow';
 
 export const StatementsView: React.FC<StatementsViewProps> = ({
   period,
@@ -137,38 +137,18 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
   };
 
   const handleExportHtml = async () => {
-    downloadHtmlStatementReport(
-      `GitBooks_Financial_Package_${period}.html`,
-      `Financial Statements — ${formatPeriodLabel(period)}`,
-      `Reporting Currency: ${currency} · Period Status: ${isPeriodClosed ? 'Closed & Locked' : 'Open'}`,
-      [
-        {
-          heading: 'Income Statement (Profit & Loss)',
-          headers: ['Account', 'Amount'],
-          rows: [
-            ...pnl.revenueLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(l.amountCents, currency)]),
-            ['Total Revenue', formatMoney(pnl.totalRevenueCents, currency)],
-            ...pnl.expenseLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(-l.amountCents, currency)]),
-            ['Total Expenses', formatMoney(-pnl.totalExpenseCents, currency)],
-            ['Net Income', formatMoney(pnl.netIncomeCents, currency, true)],
-          ],
-        },
-        {
-          heading: 'Balance Sheet',
-          headers: ['Account', 'Balance'],
-          rows: [
-            ...balanceSheet.assetLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(l.amountCents, currency)]),
-            ['Total Assets', formatMoney(balanceSheet.totalAssetsCents, currency)],
-            ...balanceSheet.liabilityLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(l.amountCents, currency)]),
-            ['Total Liabilities', formatMoney(balanceSheet.totalLiabilitiesCents, currency)],
-            ...balanceSheet.equityLines.map((l) => [`${l.code} · ${l.name}`, formatMoney(l.amountCents, currency)]),
-            ['Current Period Net Income', formatMoney(balanceSheet.currentNetIncomeCents, currency)],
-            ['Total Liabilities & Equity', formatMoney(balanceSheet.totalLiabilitiesCents + balanceSheet.totalEquityCents, currency)],
-          ],
-        },
-      ],
-    );
-    await onRecordExport('Financial Package', 'HTML', period);
+    const spec = buildStatementReportSpec({
+      tab: activeTab,
+      period,
+      currency,
+      isPeriodClosed,
+      pnl,
+      balanceSheet,
+      trialBalance,
+      cashFlow,
+    });
+    downloadHtmlStatementReport(spec.filename, spec.title, spec.subtitle, spec.sections);
+    await onRecordExport(spec.recordName, 'HTML', period);
   };
 
   return (
@@ -219,6 +199,7 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
           <button
             type="button"
             onClick={handleExportJson}
+            title="Download all 4 monthly reports in one raw JSON data file for backup or use in other apps"
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#8B949E] hover:text-[#E6EDF3] border border-[#242E3F] rounded whitespace-nowrap shrink-0"
           >
             <FileCode2 className="w-3.5 h-3.5" />
