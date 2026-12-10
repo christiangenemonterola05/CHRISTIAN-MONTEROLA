@@ -1,10 +1,12 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
-  signInWithPopup,
-  signOut,
   onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
   type User,
 } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
@@ -68,6 +70,29 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function formatAuthErrorMessage(error: unknown): string {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code ?? '')
+      : '';
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+
+  if (code === 'auth/unauthorized-domain' || rawMessage.includes('auth/unauthorized-domain')) {
+    return `Google Sign-In is blocked on "${host}". Open Firebase Console -> Authentication -> Settings -> Authorized domains (project ${firebaseConfig.projectId}) and add "${host}".`;
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Sign-in popup was blocked by your browser. Please allow popups for this site or try again.';
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Google Sign-In was cancelled before finishing.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while signing in. Check your internet connection and try again.';
+  }
+  return rawMessage || 'Google Sign-In failed.';
+}
+
 async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
@@ -80,9 +105,38 @@ async function testConnection(): Promise<void> {
 
 testConnection();
 
-export async function signInWithGoogle(): Promise<User> {
-  const cred = await signInWithPopup(auth, googleProvider);
-  return cred.user;
+export async function completeRedirectSignIn(): Promise<User | null> {
+  try {
+    const result = await getRedirectResult(auth);
+    return result?.user ?? null;
+  } catch (error) {
+    throw new Error(formatAuthErrorMessage(error));
+  }
+}
+
+export async function signInWithGoogle(): Promise<User | null> {
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return cred.user;
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code ?? '')
+        : '';
+    const isStandaloneWindow =
+      typeof window !== 'undefined' && window.self === window.top;
+
+    // On mobile browsers outside an iframe, fall back to redirect when popups are blocked
+    if (
+      isStandaloneWindow &&
+      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+
+    throw new Error(formatAuthErrorMessage(error));
+  }
 }
 
 export async function signOutUser(): Promise<void> {

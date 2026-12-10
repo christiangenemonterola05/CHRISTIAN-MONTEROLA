@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   collection,
@@ -14,6 +14,7 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type WriteBatch,
 } from 'firebase/firestore';
 import {
   buildClosingEntry,
@@ -24,6 +25,12 @@ import {
   validateJournalEntryLines,
 } from '../accounting/engine';
 import { createCleanAccounts, createFreshWorkspace } from '../accounting/seedData';
+import {
+  findMissingCoreAccounts,
+  summarizeUnsyncedLocalData,
+  toSafeFirestoreId,
+  type LocalSyncSummary,
+} from '../accounting/syncHelpers';
 import type {
   Account,
   AccountType,
@@ -41,7 +48,9 @@ import type {
   WorkspaceState,
 } from '../accounting/types';
 import {
+  completeRedirectSignIn,
   db,
+  formatAuthErrorMessage,
   handleFirestoreError,
   OperationType,
   signInWithGoogle,
@@ -106,26 +115,325 @@ export interface StoreActionResult {
   error?: string;
 }
 
+const EMPTY_LOCAL_SUMMARY: LocalSyncSummary = {
+  entryCount: 0,
+  budgetCount: 0,
+  reconciliationCount: 0,
+  closedPeriodCount: 0,
+  fixedAssetCount: 0,
+  inventoryCount: 0,
+  customAccountCount: 0,
+  totalCount: 0,
+};
+
+async function runChunkedWrites(
+  writers: Array<(batch: WriteBatch) => void>,
+): Promise<void> {
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < writers.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    const slice = writers.slice(i, i + CHUNK_SIZE);
+    for (const write of slice) {
+      write(batch);
+    }
+    await batch.commit();
+  }
+}
+
 export function useLedgerStore() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [cloudLoading, setCloudLoading] = useState(false);
+  const [syncingLocal, setSyncingLocal] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [pendingLocalSummary, setPendingLocalSummary] =
+    useState<LocalSyncSummary>(EMPTY_LOCAL_SUMMARY);
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => loadLocalWorkspace());
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
+  const patchedCoreForUidRef = useRef<string | null>(null);
 
-  // Subscribe to Firebase Auth state
+  const localSyncSummary = useMemo(
+    () => (user ? pendingLocalSummary : summarizeUnsyncedLocalData(workspace)),
+    [user, pendingLocalSummary, workspace],
+  );
+
+  // Subscribe to Firebase Auth state and finish any mobile redirect sign-in
   useEffect(() => {
+    completeRedirectSignIn().catch((error) => {
+      setAuthError(formatAuthErrorMessage(error));
+    });
+
     const unsubscribe = subscribeAuth((nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
+      setCloudError(null);
       if (!nextUser) {
+        patchedCoreForUidRef.current = null;
+        setPendingLocalSummary(EMPTY_LOCAL_SUMMARY);
         setWorkspace(loadLocalWorkspace());
       }
     });
     return unsubscribe;
   }, []);
+
+  const uploadLocalWorkspaceToFirestore = useCallback(
+    async (
+      uid: string,
+      local: WorkspaceState,
+      options: {
+        isNewWorkspace: boolean;
+        existingAccounts?: Account[];
+        existingAuditLogs?: AuditLogEntry[];
+        actorEmail: string;
+      },
+    ) => {
+      const writers: Array<(batch: WriteBatch) => void> = [];
+
+      if (options.isNewWorkspace) {
+        const mergedAccounts = ensureCoreAccounts(local.accounts, uid);
+        for (const acc of mergedAccounts) {
+          const id = toSafeFirestoreId(acc.id, `acc-${acc.code}`);
+          writers.push((batch) =>
+            batch.set(doc(db, 'users', uid, 'accounts', id), {
+              ownerId: uid,
+              code: acc.code,
+              name: acc.name.slice(0, 80) || 'Account',
+              type: acc.type,
+              normalBalance: acc.normalBalance,
+              subtype: (acc.subtype || 'General').slice(0, 40),
+              isCash: Boolean(acc.isCash),
+              isActive: Boolean(acc.isActive),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }),
+          );
+        }
+      } else {
+        const existingMap = new Map((options.existingAccounts ?? []).map((a) => [a.id, a]));
+        const defaultMap = new Map(createCleanAccounts('local-workspace').map((a) => [a.id, a]));
+
+        for (const acc of local.accounts) {
+          const id = toSafeFirestoreId(acc.id, `acc-${acc.code}`);
+          const existing = existingMap.get(id);
+          const def = defaultMap.get(id);
+          if (!existing) {
+            writers.push((batch) =>
+              batch.set(doc(db, 'users', uid, 'accounts', id), {
+                ownerId: uid,
+                code: acc.code,
+                name: acc.name.slice(0, 80) || 'Account',
+                type: acc.type,
+                normalBalance: acc.normalBalance,
+                subtype: (acc.subtype || 'General').slice(0, 40),
+                isCash: Boolean(acc.isCash),
+                isActive: Boolean(acc.isActive),
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              }),
+            );
+          } else if (
+            def &&
+            (acc.name !== def.name || acc.subtype !== def.subtype || acc.isActive !== def.isActive) &&
+            (acc.name !== existing.name ||
+              acc.subtype !== existing.subtype ||
+              acc.isActive !== existing.isActive)
+          ) {
+            writers.push((batch) =>
+              batch.update(doc(db, 'users', uid, 'accounts', id), {
+                name: acc.name.slice(0, 80) || existing.name,
+                subtype: (acc.subtype || existing.subtype).slice(0, 40),
+                isActive: Boolean(acc.isActive),
+                updatedAt: serverTimestamp(),
+              }),
+            );
+          }
+        }
+      }
+
+      for (const entry of local.journalEntries) {
+        if (!entry.lines || entry.lines.length < 2 || entry.totalCents <= 0) continue;
+        const id = toSafeFirestoreId(entry.id, 'je');
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'journalEntries', id), {
+            ownerId: uid,
+            entryNumber: (entry.entryNumber || 'JE-LOCAL').slice(0, 24),
+            date: entry.date,
+            period: entry.period,
+            memo: (entry.memo || 'Entry').slice(0, 240),
+            reference: (entry.reference || '').slice(0, 64),
+            source: entry.source,
+            status: entry.status,
+            reconciled: Boolean(entry.reconciled),
+            totalCents: entry.totalCents,
+            lines: entry.lines.slice(0, 20).map((l) => ({
+              accountId: toSafeFirestoreId(l.accountId, 'acc'),
+              accountCode: (l.accountCode || '0000').slice(0, 16),
+              accountName: (l.accountName || 'Account').slice(0, 80),
+              debitCents: Math.max(0, Math.round(l.debitCents)),
+              creditCents: Math.max(0, Math.round(l.creditCents)),
+              memo: (l.memo || '').slice(0, 120),
+            })),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const bud of local.budgets) {
+        const id = toSafeFirestoreId(bud.id, `bud-${bud.period}`);
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'budgets', id), {
+            ownerId: uid,
+            period: bud.period,
+            accountId: toSafeFirestoreId(bud.accountId, 'acc'),
+            accountCode: bud.accountCode,
+            accountName: (bud.accountName || 'Budget').slice(0, 80),
+            limitCents: Math.max(0, Math.round(bud.limitCents)),
+            alertThresholdPct: Math.min(100, Math.max(10, Math.round(bud.alertThresholdPct))),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const rec of local.reconciliationItems) {
+        if (rec.amountCents <= 0) continue;
+        const id = toSafeFirestoreId(rec.id, 'rec');
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'reconciliationItems', id), {
+            ownerId: uid,
+            period: rec.period,
+            bankAccountId: toSafeFirestoreId(rec.bankAccountId, 'acc'),
+            statementDate: rec.statementDate,
+            description: (rec.description || 'Bank item').slice(0, 160),
+            amountCents: Math.max(1, Math.round(rec.amountCents)),
+            direction: rec.direction,
+            matchStatus: rec.matchStatus,
+            matchedEntryId: rec.matchedEntryId || '',
+            confidence: Math.min(100, Math.max(0, Math.round(rec.confidence || 0))),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const cp of local.closedPeriods) {
+        const id = toSafeFirestoreId(cp.id || cp.period, 'cp');
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'closedPeriods', id), {
+            ownerId: uid,
+            period: cp.period,
+            closingEntryId: toSafeFirestoreId(cp.closingEntryId, 'je-close'),
+            netIncomeCents: Math.round(cp.netIncomeCents),
+            closedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const asset of local.fixedAssets) {
+        if (asset.costCents <= 0) continue;
+        const id = toSafeFirestoreId(asset.id, 'fa');
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'fixedAssets', id), {
+            ownerId: uid,
+            name: (asset.name || 'Fixed Asset').slice(0, 100),
+            category: (asset.category || 'Equipment').slice(0, 48),
+            purchaseDate: asset.purchaseDate,
+            costCents: Math.max(1, Math.round(asset.costCents)),
+            usefulLifeMonths: Math.min(600, Math.max(1, Math.round(asset.usefulLifeMonths))),
+            salvageValueCents: Math.min(asset.costCents, Math.max(0, Math.round(asset.salvageValueCents))),
+            accumulatedDepCents: Math.min(asset.costCents, Math.max(0, Math.round(asset.accumulatedDepCents))),
+            status: asset.status,
+            notes: (asset.notes || '').slice(0, 200),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const item of local.inventoryItems) {
+        const id = toSafeFirestoreId(item.id, 'inv');
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'inventoryItems', id), {
+            ownerId: uid,
+            sku: (item.sku || '').slice(0, 32),
+            name: (item.name || 'Item').slice(0, 100),
+            unit: (item.unit || 'pcs').slice(0, 24),
+            quantity: Math.max(0, Number(item.quantity) || 0),
+            reorderLevel: Math.max(0, Number(item.reorderLevel) || 0),
+            unitCostCents: Math.max(0, Math.round(item.unitCostCents)),
+            lastCountedDate: item.lastCountedDate,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      if (options.isNewWorkspace) {
+        for (const log of local.auditLogs) {
+          const id = toSafeFirestoreId(log.id, 'log');
+          writers.push((batch) =>
+            batch.set(doc(db, 'users', uid, 'auditLogs', id), {
+              ownerId: uid,
+              sequence: Math.max(1, Math.round(log.sequence)),
+              action: (log.action || 'ACTION').slice(0, 64),
+              entityType: (log.entityType || 'Workspace').slice(0, 48),
+              entityId: (log.entityId || id).slice(0, 128),
+              summary: (log.summary || 'Action recorded').slice(0, 280),
+              actorEmail: (options.actorEmail || log.actorEmail || 'user@ledgerterminal.app').slice(0, 200),
+              previousHash: (log.previousHash || '0000000000000000').slice(0, 64),
+              checksum: (log.checksum || '0000000000000000').slice(0, 64),
+              createdAt: serverTimestamp(),
+            }),
+          );
+        }
+      } else {
+        const existingLogs = [...(options.existingAuditLogs ?? [])].sort(
+          (a, b) => a.sequence - b.sequence,
+        );
+        const last = existingLogs[existingLogs.length - 1];
+        const seq = last ? last.sequence + 1 : 1;
+        const prevHash = last ? last.checksum : '0000000000000000';
+        const localSummary = summarizeUnsyncedLocalData(local);
+        const summaryText = `Uploaded ${localSummary.totalCount} local item(s) from this browser into online account.`.slice(
+          0,
+          280,
+        );
+        const checksum = computeAuditChecksum(
+          prevHash,
+          seq,
+          'SYNC_LOCAL_DATA',
+          'UserWorkspace',
+          uid,
+          summaryText,
+        );
+        const logId = `log-${String(seq).padStart(4, '0')}-${Date.now().toString(36)}`;
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'auditLogs', logId), {
+            ownerId: uid,
+            sequence: seq,
+            action: 'SYNC_LOCAL_DATA',
+            entityType: 'UserWorkspace',
+            entityId: uid,
+            summary: summaryText,
+            actorEmail: (options.actorEmail || 'user@ledgerterminal.app').slice(0, 200),
+            previousHash: prevHash,
+            checksum,
+            createdAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      if (writers.length > 0) {
+        await runChunkedWrites(writers);
+      }
+      saveLocalWorkspace(createFreshWorkspace());
+      setPendingLocalSummary(EMPTY_LOCAL_SUMMARY);
+    },
+    [],
+  );
 
   // When authenticated, initialize user workspace doc & subscribe to user-scoped collections
   useEffect(() => {
@@ -136,46 +444,49 @@ export function useLedgerStore() {
 
     async function initAndSubscribe() {
       setCloudLoading(true);
+      setCloudError(null);
       const userDocRef = doc(db, 'users', uid);
+      const localSnapshot = loadLocalWorkspace();
+      const localSummary = summarizeUnsyncedLocalData(localSnapshot);
+
       try {
         const userSnap = await getDoc(userDocRef);
         if (!userSnap.exists()) {
-          const batch = writeBatch(db);
-          const cleanAccounts = createCleanAccounts(uid);
-          batch.set(userDocRef, {
+          // Create root user workspace first so workspaceExists(userId) succeeds in Firestore rules
+          await setDoc(userDocRef, {
             uid,
-            displayName: user?.displayName || 'Account Holder',
-            email: user?.email || 'user@ledgerterminal.app',
-            baseCurrency: 'PHP',
+            displayName: (user?.displayName || 'Account Holder').slice(0, 100),
+            email: (user?.email || 'user@ledgerterminal.app').slice(0, 200),
+            baseCurrency: localSummary.totalCount > 0 ? localSnapshot.baseCurrency : 'PHP',
             seededDemo: false,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
 
-          for (const acc of cleanAccounts) {
-            batch.set(doc(db, 'users', uid, 'accounts', acc.id), {
-              ownerId: uid,
-              code: acc.code,
-              name: acc.name,
-              type: acc.type,
-              normalBalance: acc.normalBalance,
-              subtype: acc.subtype,
-              isCash: acc.isCash,
-              isActive: acc.isActive,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-
-          await batch.commit();
+          await uploadLocalWorkspaceToFirestore(uid, localSnapshot, {
+            isNewWorkspace: true,
+            actorEmail: user?.email || 'user@ledgerterminal.app',
+          });
         } else {
           const data = userSnap.data();
           if (data?.baseCurrency && !cancelled) {
             setWorkspace((prev) => ({ ...prev, baseCurrency: data.baseCurrency as CurrencyCode }));
           }
+          if (!cancelled && localSummary.totalCount > 0) {
+            setPendingLocalSummary(localSummary);
+          }
         }
       } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+        console.error('Firestore initialization error:', error);
+        if (!cancelled) {
+          setCloudError(
+            error instanceof Error
+              ? error.message
+              : 'Could not connect to your online workspace. Check your internet connection or Firestore permissions.',
+          );
+          setCloudLoading(false);
+        }
+        return;
       }
 
       if (cancelled) return;
@@ -211,7 +522,13 @@ export function useLedgerStore() {
             apply(docs);
           },
           (error) => {
-            handleFirestoreError(error, OperationType.LIST, path);
+            console.error(`Firestore listener error (${path}):`, error);
+            if (!cancelled) {
+              setCloudError(
+                `Could not load ${subName}: ${error instanceof Error ? error.message : 'permission or network error'}.`,
+              );
+              setCloudLoading(false);
+            }
           },
         );
         unsubs.push(unsub);
@@ -219,6 +536,31 @@ export function useLedgerStore() {
 
       subscribeSubcollection<Account>('accounts', 'code', 'asc', (accounts) => {
         setWorkspace((prev) => ({ ...prev, accounts }));
+        // Backfill any newly added core accounts (1300, 1500, 2200, 5070) for older cloud workspaces
+        if (patchedCoreForUidRef.current !== uid && accounts.length > 0) {
+          patchedCoreForUidRef.current = uid;
+          const missing = findMissingCoreAccounts(accounts, uid);
+          if (missing.length > 0) {
+            runChunkedWrites(
+              missing.map((acc) => (batch) =>
+                batch.set(doc(db, 'users', uid, 'accounts', acc.id), {
+                  ownerId: uid,
+                  code: acc.code,
+                  name: acc.name,
+                  type: acc.type,
+                  normalBalance: acc.normalBalance,
+                  subtype: acc.subtype,
+                  isCash: acc.isCash,
+                  isActive: acc.isActive,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                }),
+              ),
+            ).catch((err) => {
+              console.error('Failed to backfill core accounts:', err);
+            });
+          }
+        }
       });
       subscribeSubcollection<JournalEntry>('journalEntries', 'date', 'desc', (journalEntries) => {
         setWorkspace((prev) => ({ ...prev, journalEntries }));
@@ -255,7 +597,7 @@ export function useLedgerStore() {
       cancelled = true;
       unsubs.forEach((u) => u());
     };
-  }, [authReady, user]);
+  }, [authReady, user, uploadLocalWorkspaceToFirestore]);
 
   const ownerId = user?.uid ?? 'local-workspace';
   const actorEmail = user?.email ?? 'local-user@device';
@@ -1933,17 +2275,51 @@ export function useLedgerStore() {
     [isPeriodClosed, createJournalEntry],
   );
 
+  const syncLocalDataToCloud = useCallback(
+    async (mode: 'merge' | 'discard'): Promise<StoreActionResult> => {
+      if (!user) return { ok: false, error: 'Please sign in with Google first.' };
+      if (mode === 'discard') {
+        saveLocalWorkspace(createFreshWorkspace());
+        setPendingLocalSummary(EMPTY_LOCAL_SUMMARY);
+        return { ok: true };
+      }
+
+      setSyncingLocal(true);
+      setCloudError(null);
+      try {
+        const localSnapshot = loadLocalWorkspace();
+        await uploadLocalWorkspaceToFirestore(user.uid, localSnapshot, {
+          isNewWorkspace: false,
+          existingAccounts: workspaceRef.current.accounts,
+          existingAuditLogs: workspaceRef.current.auditLogs,
+          actorEmail: user.email || 'user@ledgerterminal.app',
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to upload local data to your online account.';
+        setCloudError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        setSyncingLocal(false);
+      }
+    },
+    [user, uploadLocalWorkspaceToFirestore],
+  );
+
   const loginWithGoogle = useCallback(async () => {
     setAuthError(null);
+    setCloudError(null);
     try {
       await signInWithGoogle();
     } catch (error) {
-      setAuthError(error instanceof Error ? error.message : 'Google Sign-In failed.');
+      setAuthError(formatAuthErrorMessage(error));
     }
   }, []);
 
   const logout = useCallback(async () => {
     setAuthError(null);
+    setCloudError(null);
     await signOutUser();
   }, []);
 
@@ -1958,7 +2334,10 @@ export function useLedgerStore() {
     authReady,
     user,
     cloudLoading,
+    syncingLocal,
     authError,
+    cloudError,
+    localSyncSummary,
     workspace,
     isPeriodClosed,
     createJournalEntry,
@@ -1982,6 +2361,7 @@ export function useLedgerStore() {
     updateInventoryCount,
     deleteInventoryItem,
     syncInventoryToLedger,
+    syncLocalDataToCloud,
     loginWithGoogle,
     logout,
     clearAllData,

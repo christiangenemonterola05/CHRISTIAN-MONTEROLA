@@ -19,6 +19,11 @@ import {
   verifyAuditChain,
 } from './engine';
 import { createCleanAccounts, createFreshWorkspace } from './seedData';
+import {
+  findMissingCoreAccounts,
+  summarizeUnsyncedLocalData,
+  toSafeFirestoreId,
+} from './syncHelpers';
 import type {
   AuditLogEntry,
   Budget,
@@ -511,3 +516,42 @@ test('fixed asset and inventory summaries compute book value, value on hand, and
   assert.equal(invSummary.totalValueCents, 210000);
   assert.equal(invSummary.lowStockCount, 1);
 });
+
+test('syncHelpers accurately detects unsynced local data, missing core accounts, and safe IDs', () => {
+  const clean = createFreshWorkspace();
+  assert.equal(summarizeUnsyncedLocalData(clean).totalCount, 0);
+
+  const modified = createFreshWorkspace();
+  modified.accounts = modified.accounts.map((a) =>
+    a.code === '5020' ? { ...a, name: 'Food & Dining' } : a,
+  );
+  modified.inventoryItems = [
+    {
+      id: 'inv-1',
+      ownerId: 'local-workspace',
+      sku: 'CB-1',
+      name: 'Coffee Beans',
+      unit: 'pcs',
+      quantity: 4,
+      reorderLevel: 2,
+      unitCostCents: 45000,
+      lastCountedDate: '2026-12-09',
+    },
+  ];
+  const summary = summarizeUnsyncedLocalData(modified);
+  assert.equal(summary.customAccountCount, 1);
+  assert.equal(summary.inventoryCount, 1);
+  assert.equal(summary.totalCount, 2);
+
+  const legacyAccounts = createCleanAccounts('u1').filter(
+    (a) => a.code !== '1300' && a.code !== '1500' && a.code !== '2200',
+  );
+  const missing = findMissingCoreAccounts(legacyAccounts, 'u1');
+  assert.deepEqual(
+    missing.map((m) => m.code).sort(),
+    ['1300', '1500', '2200'],
+  );
+
+  assert.equal(toSafeFirestoreId('bud-2026-12:5020', 'bud'), 'bud-2026-12-5020');
+});
+
