@@ -381,12 +381,18 @@ export function computeCashFlowStatement(
 
     let entryCashDelta = 0;
     const counterTypes = new Set<AccountType>();
+    let hasFixedOrLongTermAsset = false;
     for (const line of entry.lines) {
       if (cashAccountIds.has(line.accountId)) {
         entryCashDelta += line.debitCents - line.creditCents;
       } else {
         const acc = accMap.get(line.accountId);
-        if (acc) counterTypes.add(acc.type);
+        if (acc) {
+          counterTypes.add(acc.type);
+          if (acc.type === 'asset' && acc.code !== '1200' && acc.code !== '1300') {
+            hasFixedOrLongTermAsset = true;
+          }
+        }
       }
     }
 
@@ -395,16 +401,10 @@ export function computeCashFlowStatement(
     if (entry.period < period) {
       beginningCashCents += entryCashDelta;
     } else if (entry.period === period) {
-      if (counterTypes.has('equity') || counterTypes.has('liability')) {
-        // Distinguish short-term credit card operating spend vs equity/long-term financing
-        const hasEquity = counterTypes.has('equity');
-        if (hasEquity) {
-          financingCents += entryCashDelta;
-        } else {
-          operatingCents += entryCashDelta;
-        }
-      } else if (counterTypes.has('asset')) {
-        // Non-cash asset purchase/sale (e.g., Equipment)
+      if (counterTypes.has('equity')) {
+        financingCents += entryCashDelta;
+      } else if (hasFixedOrLongTermAsset) {
+        // Non-inventory fixed asset purchase/sale (e.g., 1500 Fixed Assets & Equipment)
         investingCents += entryCashDelta;
       } else {
         operatingCents += entryCashDelta;
@@ -926,4 +926,161 @@ export function buildCsvString(headers: string[], rows: (string | number)[][]): 
     return s;
   };
   return [headers.map(escapeCell).join(','), ...rows.map((r) => r.map(escapeCell).join(','))].join('\n');
+}
+
+export function buildInventoryUseLines(params: {
+  itemName: string;
+  unit: string;
+  quantityUsed: number;
+  costUsedCents: number;
+  inventoryAcc: Account;
+  expenseAcc: Account;
+  note?: string;
+}): JournalLine[] {
+  const { itemName, unit, quantityUsed, costUsedCents, inventoryAcc, expenseAcc, note } = params;
+  if (costUsedCents <= 0) return [];
+  const label = (note?.trim() || `Used ${quantityUsed} ${unit} of ${itemName}`).slice(0, 120);
+  return [
+    {
+      accountId: expenseAcc.id,
+      accountCode: expenseAcc.code,
+      accountName: expenseAcc.name,
+      debitCents: costUsedCents,
+      creditCents: 0,
+      memo: label,
+    },
+    {
+      accountId: inventoryAcc.id,
+      accountCode: inventoryAcc.code,
+      accountName: inventoryAcc.name,
+      debitCents: 0,
+      creditCents: costUsedCents,
+      memo: `Removed ${quantityUsed} ${unit} from stock`.slice(0, 120),
+    },
+  ];
+}
+
+export function buildInventorySaleLines(params: {
+  itemName: string;
+  unit: string;
+  quantitySold: number;
+  saleTotalCents: number;
+  costRemovedCents: number;
+  depositAcc: Account;
+  incomeAcc: Account;
+  inventoryAcc: Account;
+  cogsAcc: Account;
+}): JournalLine[] {
+  const {
+    itemName,
+    unit,
+    quantitySold,
+    saleTotalCents,
+    costRemovedCents,
+    depositAcc,
+    incomeAcc,
+    inventoryAcc,
+    cogsAcc,
+  } = params;
+
+  const lines: JournalLine[] = [];
+  if (saleTotalCents > 0) {
+    lines.push(
+      {
+        accountId: depositAcc.id,
+        accountCode: depositAcc.code,
+        accountName: depositAcc.name,
+        debitCents: saleTotalCents,
+        creditCents: 0,
+        memo: `Received for ${quantitySold} ${unit} ${itemName}`.slice(0, 120),
+      },
+      {
+        accountId: incomeAcc.id,
+        accountCode: incomeAcc.code,
+        accountName: incomeAcc.name,
+        debitCents: 0,
+        creditCents: saleTotalCents,
+        memo: `Sold ${quantitySold} ${unit} ${itemName}`.slice(0, 120),
+      },
+    );
+  }
+  if (costRemovedCents > 0) {
+    lines.push(
+      {
+        accountId: cogsAcc.id,
+        accountCode: cogsAcc.code,
+        accountName: cogsAcc.name,
+        debitCents: costRemovedCents,
+        creditCents: 0,
+        memo: `Cost of ${quantitySold} ${unit} ${itemName}`.slice(0, 120),
+      },
+      {
+        accountId: inventoryAcc.id,
+        accountCode: inventoryAcc.code,
+        accountName: inventoryAcc.name,
+        debitCents: 0,
+        creditCents: costRemovedCents,
+        memo: `Stock sold (${quantitySold} ${unit})`.slice(0, 120),
+      },
+    );
+  }
+  return lines;
+}
+
+export function buildFixedAssetSaleLines(params: {
+  assetName: string;
+  costCents: number;
+  salePriceCents: number;
+  fixedAssetAcc: Account;
+  depositAcc?: Account;
+  gainAcc?: Account;
+  lossAcc?: Account;
+}): JournalLine[] {
+  const { assetName, costCents, salePriceCents, fixedAssetAcc, depositAcc, gainAcc, lossAcc } = params;
+  const lines: JournalLine[] = [];
+
+  if (salePriceCents > 0 && depositAcc) {
+    lines.push({
+      accountId: depositAcc.id,
+      accountCode: depositAcc.code,
+      accountName: depositAcc.name,
+      debitCents: salePriceCents,
+      creditCents: 0,
+      memo: `Proceeds from selling ${assetName}`.slice(0, 120),
+    });
+  }
+
+  lines.push({
+    accountId: fixedAssetAcc.id,
+    accountCode: fixedAssetAcc.code,
+    accountName: fixedAssetAcc.name,
+    debitCents: 0,
+    creditCents: costCents,
+    memo: `Remove sold/disposed asset: ${assetName}`.slice(0, 120),
+  });
+
+  if (salePriceCents > costCents && gainAcc) {
+    lines.push({
+      accountId: gainAcc.id,
+      accountCode: gainAcc.code,
+      accountName: gainAcc.name,
+      debitCents: 0,
+      creditCents: salePriceCents - costCents,
+      memo: `Profit from selling ${assetName}`.slice(0, 120),
+    });
+  } else if (salePriceCents < costCents && lossAcc) {
+    lines.push({
+      accountId: lossAcc.id,
+      accountCode: lossAcc.code,
+      accountName: lossAcc.name,
+      debitCents: costCents - salePriceCents,
+      creditCents: 0,
+      memo:
+        salePriceCents === 0
+          ? `Write-off / disposal of ${assetName}`.slice(0, 120)
+          : `Loss from selling ${assetName}`.slice(0, 120),
+    });
+  }
+
+  return lines;
 }

@@ -85,9 +85,11 @@ export default function App() {
     setCurrency,
     addFixedAsset,
     updateFixedAsset,
+    sellOrDisposeFixedAsset,
     deleteFixedAsset,
     addInventoryItem,
     updateInventoryCount,
+    sellOrUseInventoryItem,
     deleteInventoryItem,
     syncInventoryToLedger,
     syncLocalDataToCloud,
@@ -589,9 +591,11 @@ export default function App() {
               inventoryItems={workspace.inventoryItems}
               onAddFixedAsset={addFixedAsset}
               onUpdateFixedAsset={updateFixedAsset}
+              onSellOrDisposeFixedAsset={sellOrDisposeFixedAsset}
               onDeleteFixedAsset={deleteFixedAsset}
               onAddInventoryItem={addInventoryItem}
               onUpdateInventoryCount={updateInventoryCount}
+              onSellOrUseInventoryItem={sellOrUseInventoryItem}
               onDeleteInventoryItem={deleteInventoryItem}
               onSyncInventoryToLedger={syncInventoryToLedger}
             />

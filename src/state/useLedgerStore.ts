@@ -18,6 +18,9 @@ import {
 } from 'firebase/firestore';
 import {
   buildClosingEntry,
+  buildFixedAssetSaleLines,
+  buildInventorySaleLines,
+  buildInventoryUseLines,
   computeAuditChecksum,
   formatMoney,
   getNormalBalanceForType,
@@ -2275,6 +2278,362 @@ export function useLedgerStore() {
     [isPeriodClosed, createJournalEntry],
   );
 
+  const sellOrUseInventoryItem = useCallback(
+    async (input: {
+      itemId: string;
+      mode: 'sell' | 'use';
+      quantity: number;
+      date: string;
+      saleTotalCents?: number;
+      depositAccountId?: string;
+      incomeAccountId?: string;
+      expenseAccountId?: string;
+      note?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = current.inventoryItems.find((i) => i.id === input.itemId);
+      if (!target) return { ok: false, error: 'Inventory item not found.' };
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+        return { ok: false, error: 'Please choose a valid date (YYYY-MM-DD).' };
+      }
+      const period = input.date.slice(0, 7);
+      if (isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Pick an open date.` };
+      }
+
+      const qty = Math.round((Number(input.quantity) || 0) * 100) / 100;
+      if (qty <= 0) {
+        return { ok: false, error: 'Quantity must be greater than zero.' };
+      }
+      if (qty > target.quantity) {
+        return {
+          ok: false,
+          error: `Only ${target.quantity} ${target.unit} available on hand.`,
+        };
+      }
+
+      const remainingQty = Math.max(0, Math.round((target.quantity - qty) * 100) / 100);
+      const costRemovedCents = Math.round(qty * target.unitCostCents);
+      const inventoryAcc =
+        current.accounts.find((a) => a.code === '1300') ??
+        current.accounts.find((a) => a.type === 'asset' && !a.isCash);
+      const defaultExpenseAcc =
+        current.accounts.find((a) => a.id === input.expenseAccountId) ??
+        current.accounts.find((a) => a.code === '5070') ??
+        current.accounts.find((a) => a.type === 'expense');
+
+      let lines: JournalLine[] = [];
+      let memo = '';
+
+      if (input.mode === 'sell') {
+        const saleTotalCents = Math.round(input.saleTotalCents ?? 0);
+        if (!Number.isInteger(saleTotalCents) || saleTotalCents <= 0) {
+          return { ok: false, error: 'Sale price must be greater than zero.' };
+        }
+        const depositAcc =
+          current.accounts.find((a) => a.id === input.depositAccountId) ??
+          current.accounts.find((a) => a.isCash);
+        const incomeAcc =
+          current.accounts.find((a) => a.id === input.incomeAccountId) ??
+          current.accounts.find((a) => a.code === '4020') ??
+          current.accounts.find((a) => a.type === 'revenue');
+
+        if (!depositAcc || !incomeAcc || !inventoryAcc || !defaultExpenseAcc) {
+          return { ok: false, error: 'Required cash, income, inventory, or cost account is missing.' };
+        }
+
+        lines = buildInventorySaleLines({
+          itemName: target.name,
+          unit: target.unit,
+          quantitySold: qty,
+          saleTotalCents,
+          costRemovedCents,
+          depositAcc,
+          incomeAcc,
+          inventoryAcc,
+          cogsAcc: defaultExpenseAcc,
+        });
+        const cleanNote = input.note?.trim();
+        memo = (
+          cleanNote
+            ? `Sold Stock: ${target.name} (${qty} ${target.unit}) — ${cleanNote}`
+            : `Sold Stock: ${target.name} (${qty} ${target.unit})`
+        ).slice(0, 240);
+      } else {
+        if (costRemovedCents > 0 && (!inventoryAcc || !defaultExpenseAcc)) {
+          return { ok: false, error: 'Inventory (1300) or expense account is missing.' };
+        }
+        if (costRemovedCents > 0 && inventoryAcc && defaultExpenseAcc) {
+          lines = buildInventoryUseLines({
+            itemName: target.name,
+            unit: target.unit,
+            quantityUsed: qty,
+            costUsedCents: costRemovedCents,
+            inventoryAcc,
+            expenseAcc: defaultExpenseAcc,
+            note: input.note,
+          });
+        }
+        const cleanNote = input.note?.trim();
+        memo = (
+          cleanNote
+            ? `Used Stock: ${target.name} (${qty} ${target.unit}) — ${cleanNote}`
+            : `Used Stock: ${target.name} (${qty} ${target.unit})`
+        ).slice(0, 240);
+      }
+
+      let journalEntry: JournalEntry | null = null;
+      if (lines.length >= 2) {
+        const check = validateJournalEntryLines(lines, current.accounts, current.baseCurrency);
+        if (!check.valid) {
+          return { ok: false, error: check.error ?? 'Could not build balanced entry.' };
+        }
+        journalEntry = {
+          id: `je-inv-${Date.now().toString(36)}`,
+          ownerId,
+          entryNumber: generateEntryNumber(current.journalEntries, period),
+          date: input.date,
+          period,
+          memo,
+          reference: (target.sku || target.id).slice(0, 64).toUpperCase(),
+          source: 'inventory_adjust',
+          status: 'posted',
+          reconciled: false,
+          totalCents: check.totalDebitCents,
+          lines,
+        };
+      }
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        input.mode === 'sell' ? 'SELL_INVENTORY' : 'USE_INVENTORY',
+        'InventoryItem',
+        target.id,
+        memo.slice(0, 280),
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/inventoryItems/${target.id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'inventoryItems', target.id), {
+            quantity: remainingQty,
+            lastCountedDate: input.date,
+            updatedAt: serverTimestamp(),
+          });
+          if (journalEntry) {
+            batch.set(doc(db, 'users', user.uid, 'journalEntries', journalEntry.id), {
+              ownerId: user.uid,
+              entryNumber: journalEntry.entryNumber,
+              date: journalEntry.date,
+              period: journalEntry.period,
+              memo: journalEntry.memo,
+              reference: journalEntry.reference,
+              source: journalEntry.source,
+              status: journalEntry.status,
+              reconciled: journalEntry.reconciled,
+              totalCents: journalEntry.totalCents,
+              lines: journalEntry.lines,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          inventoryItems: prev.inventoryItems.map((i) =>
+            i.id === target.id
+              ? { ...i, quantity: remainingQty, lastCountedDate: input.date }
+              : i,
+          ),
+          journalEntries: journalEntry ? [journalEntry, ...prev.journalEntries] : prev.journalEntries,
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const sellOrDisposeFixedAsset = useCallback(
+    async (input: {
+      assetId: string;
+      date: string;
+      salePriceCents: number;
+      depositAccountId?: string;
+      gainAccountId?: string;
+      lossAccountId?: string;
+      note?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = current.fixedAssets.find((a) => a.id === input.assetId);
+      if (!target) return { ok: false, error: 'Fixed asset not found.' };
+      if (target.status !== 'active') {
+        return { ok: false, error: 'This asset is already marked Sold / Disposed.' };
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+        return { ok: false, error: 'Please choose a valid date (YYYY-MM-DD).' };
+      }
+      const period = input.date.slice(0, 7);
+      if (isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Pick an open date.` };
+      }
+
+      const salePriceCents = Math.max(0, Math.round(input.salePriceCents || 0));
+      const fixedAssetAcc =
+        current.accounts.find((a) => a.code === '1500') ??
+        current.accounts.find((a) => a.type === 'asset' && !a.isCash && a.code !== '1300');
+      const depositAcc =
+        salePriceCents > 0
+          ? current.accounts.find((a) => a.id === input.depositAccountId) ??
+            current.accounts.find((a) => a.isCash)
+          : undefined;
+      const gainAcc =
+        current.accounts.find((a) => a.id === input.gainAccountId) ??
+        current.accounts.find((a) => a.code === '4020') ??
+        current.accounts.find((a) => a.type === 'revenue');
+      const lossAcc =
+        current.accounts.find((a) => a.id === input.lossAccountId) ??
+        current.accounts.find((a) => a.code === '5060') ??
+        current.accounts.find((a) => a.type === 'expense');
+
+      if (!fixedAssetAcc) {
+        return { ok: false, error: 'Account 1500 (Fixed Assets) is missing.' };
+      }
+      if (salePriceCents > 0 && !depositAcc) {
+        return { ok: false, error: 'Please select where the sale money was received.' };
+      }
+      if (salePriceCents > target.costCents && !gainAcc) {
+        return { ok: false, error: 'Please select an income account for the profit.' };
+      }
+      if (salePriceCents < target.costCents && !lossAcc) {
+        return { ok: false, error: 'Please select an expense account for the loss / write-off.' };
+      }
+
+      const lines = buildFixedAssetSaleLines({
+        assetName: target.name,
+        costCents: target.costCents,
+        salePriceCents,
+        fixedAssetAcc,
+        depositAcc,
+        gainAcc,
+        lossAcc,
+      });
+      const check = validateJournalEntryLines(lines, current.accounts, current.baseCurrency);
+      if (!check.valid) {
+        return { ok: false, error: check.error ?? 'Could not build balanced entry.' };
+      }
+
+      const actionLabel = salePriceCents > 0 ? 'Sold Fixed Asset' : 'Disposed Fixed Asset';
+      const cleanNote = input.note?.trim();
+      const memo = (
+        cleanNote
+          ? `${actionLabel}: ${target.name} (${formatMoney(salePriceCents, current.baseCurrency)}) — ${cleanNote}`
+          : `${actionLabel}: ${target.name} (${formatMoney(salePriceCents, current.baseCurrency)})`
+      ).slice(0, 240);
+
+      const journalEntry: JournalEntry = {
+        id: `je-fa-sale-${Date.now().toString(36)}`,
+        ownerId,
+        entryNumber: generateEntryNumber(current.journalEntries, period),
+        date: input.date,
+        period,
+        memo,
+        reference: target.id.slice(0, 64).toUpperCase(),
+        source: 'asset_purchase',
+        status: 'posted',
+        reconciled: false,
+        totalCents: check.totalDebitCents,
+        lines,
+      };
+
+      const disposalNote =
+        salePriceCents > 0
+          ? `Sold ${input.date} for ${formatMoney(salePriceCents, current.baseCurrency)}`
+          : `Disposed ${input.date}`;
+      const nextNotes = [target.notes, disposalNote, cleanNote].filter(Boolean).join(' · ').slice(0, 200);
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        salePriceCents > 0 ? 'SELL_FIXED_ASSET' : 'DISPOSE_FIXED_ASSET',
+        'FixedAsset',
+        target.id,
+        memo.slice(0, 280),
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/fixedAssets/${target.id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'fixedAssets', target.id), {
+            status: 'disposed',
+            notes: nextNotes,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'journalEntries', journalEntry.id), {
+            ownerId: user.uid,
+            entryNumber: journalEntry.entryNumber,
+            date: journalEntry.date,
+            period: journalEntry.period,
+            memo: journalEntry.memo,
+            reference: journalEntry.reference,
+            source: journalEntry.source,
+            status: journalEntry.status,
+            reconciled: journalEntry.reconciled,
+            totalCents: journalEntry.totalCents,
+            lines: journalEntry.lines,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          fixedAssets: prev.fixedAssets.map((a) =>
+            a.id === target.id ? { ...a, status: 'disposed', notes: nextNotes } : a,
+          ),
+          journalEntries: [journalEntry, ...prev.journalEntries],
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
   const syncLocalDataToCloud = useCallback(
     async (mode: 'merge' | 'discard'): Promise<StoreActionResult> => {
       if (!user) return { ok: false, error: 'Please sign in with Google first.' };
@@ -2356,9 +2715,11 @@ export function useLedgerStore() {
     setCurrency,
     addFixedAsset,
     updateFixedAsset,
+    sellOrDisposeFixedAsset,
     deleteFixedAsset,
     addInventoryItem,
     updateInventoryCount,
+    sellOrUseInventoryItem,
     deleteInventoryItem,
     syncInventoryToLedger,
     syncLocalDataToCloud,

@@ -1,5 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Minus, Package, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDownRight,
+  Banknote,
+  CheckCircle2,
+  Minus,
+  Package,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   computeFixedAssetSummary,
   computeInventorySummary,
@@ -38,6 +49,15 @@ interface AssetsInventoryViewProps {
     assetId: string,
     patch: { accumulatedDepCents?: number; status?: FixedAssetStatus; notes?: string },
   ) => Promise<void>;
+  onSellOrDisposeFixedAsset: (input: {
+    assetId: string;
+    date: string;
+    salePriceCents: number;
+    depositAccountId?: string;
+    gainAccountId?: string;
+    lossAccountId?: string;
+    note?: string;
+  }) => Promise<StoreActionResult>;
   onDeleteFixedAsset: (assetId: string) => Promise<void>;
   onAddInventoryItem: (input: {
     sku: string;
@@ -56,6 +76,17 @@ interface AssetsInventoryViewProps {
     countedDate: string,
     reason?: string,
   ) => Promise<StoreActionResult>;
+  onSellOrUseInventoryItem: (input: {
+    itemId: string;
+    mode: 'sell' | 'use';
+    quantity: number;
+    date: string;
+    saleTotalCents?: number;
+    depositAccountId?: string;
+    incomeAccountId?: string;
+    expenseAccountId?: string;
+    note?: string;
+  }) => Promise<StoreActionResult>;
   onDeleteInventoryItem: (itemId: string) => Promise<void>;
   onSyncInventoryToLedger: (
     date: string,
@@ -73,9 +104,11 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
   inventoryItems,
   onAddFixedAsset,
   onUpdateFixedAsset,
+  onSellOrDisposeFixedAsset,
   onDeleteFixedAsset,
   onAddInventoryItem,
   onUpdateInventoryCount,
+  onSellOrUseInventoryItem,
   onDeleteInventoryItem,
   onSyncInventoryToLedger,
 }) => {
@@ -88,6 +121,24 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
       activeAccounts.filter(
         (a) => a.isCash || a.type === 'liability' || a.code === '3010',
       ),
+    [activeAccounts],
+  );
+  const depositAccounts = useMemo(
+    () => activeAccounts.filter((a) => a.isCash || a.code === '1200'),
+    [activeAccounts],
+  );
+  const revenueAccounts = useMemo(
+    () =>
+      activeAccounts
+        .filter((a) => a.type === 'revenue')
+        .sort((a, b) => (a.code === '4020' ? -1 : b.code === '4020' ? 1 : a.code.localeCompare(b.code))),
+    [activeAccounts],
+  );
+  const expenseAccounts = useMemo(
+    () =>
+      activeAccounts
+        .filter((a) => a.type === 'expense')
+        .sort((a, b) => (a.code === '5070' ? -1 : b.code === '5070' ? 1 : a.code.localeCompare(b.code))),
     [activeAccounts],
   );
   const syncOffsetAccounts = useMemo(
@@ -131,6 +182,21 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
   const [editingQtyVal, setEditingQtyVal] = useState('');
   const [invFeedback, setInvFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Inventory Sell / Use modal state
+  const [invActionTarget, setInvActionTarget] = useState<{
+    item: InventoryItem;
+    mode: 'sell' | 'use';
+  } | null>(null);
+  const [invActionQty, setInvActionQty] = useState('1');
+  const [invActionDate, setInvActionDate] = useState(todayStr);
+  const [invActionPrice, setInvActionPrice] = useState('');
+  const [invActionDepositId, setInvActionDepositId] = useState(depositAccounts[0]?.id ?? '');
+  const [invActionIncomeId, setInvActionIncomeId] = useState(revenueAccounts[0]?.id ?? '');
+  const [invActionExpenseId, setInvActionExpenseId] = useState(expenseAccounts[0]?.id ?? '');
+  const [invActionNote, setInvActionNote] = useState('');
+  const [invActionError, setInvActionError] = useState<string | null>(null);
+  const [invActionSaving, setInvActionSaving] = useState(false);
+
   // Fixed asset form state
   const [faName, setFaName] = useState('');
   const [faCategory, setFaCategory] = useState('Equipment');
@@ -142,6 +208,19 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
   const [faAlsoPost, setFaAlsoPost] = useState(true);
   const [faFundingId, setFaFundingId] = useState(fundingAccounts[0]?.id ?? '');
   const [faFeedback, setFaFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Fixed Asset Sell / Dispose modal state
+  const [faDisposeTarget, setFaDisposeTarget] = useState<FixedAsset | null>(null);
+  const [faDisposeDate, setFaDisposeDate] = useState(todayStr);
+  const [faDisposePrice, setFaDisposePrice] = useState('0.00');
+  const [faDisposeDepositId, setFaDisposeDepositId] = useState(depositAccounts[0]?.id ?? '');
+  const [faDisposeGainId, setFaDisposeGainId] = useState(revenueAccounts[0]?.id ?? '');
+  const [faDisposeLossId, setFaDisposeLossId] = useState(
+    activeAccounts.find((a) => a.code === '5060')?.id ?? expenseAccounts[0]?.id ?? '',
+  );
+  const [faDisposeNote, setFaDisposeNote] = useState('');
+  const [faDisposeError, setFaDisposeError] = useState<string | null>(null);
+  const [faDisposeSaving, setFaDisposeSaving] = useState(false);
 
   const handleCreateInventory = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -207,6 +286,92 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
     setFaCost('');
     setFaNotes('');
     setFaFeedback({ ok: true, text: 'Fixed asset added.' });
+  };
+
+  const openInvAction = (item: InventoryItem, mode: 'sell' | 'use') => {
+    setInvActionTarget({ item, mode });
+    const defaultQty = item.quantity >= 1 ? 1 : item.quantity;
+    setInvActionQty(String(defaultQty));
+    setInvActionDate(todayStr);
+    setInvActionPrice(mode === 'sell' && item.unitCostCents > 0 ? (item.unitCostCents / 100).toFixed(2) : '');
+    setInvActionDepositId(depositAccounts[0]?.id ?? '');
+    setInvActionIncomeId(revenueAccounts[0]?.id ?? '');
+    setInvActionExpenseId(expenseAccounts[0]?.id ?? '');
+    setInvActionNote('');
+    setInvActionError(null);
+  };
+
+  const handleSubmitInvAction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!invActionTarget) return;
+    setInvActionError(null);
+    setInvActionSaving(true);
+    const qty = Number.parseFloat(invActionQty);
+    const saleTotalCents = parseMoneyToCents(invActionPrice);
+    const res = await onSellOrUseInventoryItem({
+      itemId: invActionTarget.item.id,
+      mode: invActionTarget.mode,
+      quantity: Number.isFinite(qty) ? qty : 0,
+      date: invActionDate,
+      saleTotalCents: invActionTarget.mode === 'sell' ? saleTotalCents : undefined,
+      depositAccountId: invActionDepositId,
+      incomeAccountId: invActionIncomeId,
+      expenseAccountId: invActionExpenseId,
+      note: invActionNote,
+    });
+    setInvActionSaving(false);
+    if (!res.ok) {
+      setInvActionError(res.error ?? 'Could not save action.');
+      return;
+    }
+    const label =
+      invActionTarget.mode === 'sell'
+        ? `Recorded sale of ${qty} ${invActionTarget.item.unit} of ${invActionTarget.item.name} and updated books.`
+        : `Recorded use of ${qty} ${invActionTarget.item.unit} of ${invActionTarget.item.name} and updated books.`;
+    setInvActionTarget(null);
+    setInvFeedback({ ok: true, text: label });
+  };
+
+  const openFaDispose = (asset: FixedAsset) => {
+    const bookVal = Math.max(0, asset.costCents - asset.accumulatedDepCents);
+    setFaDisposeTarget(asset);
+    setFaDisposeDate(todayStr);
+    setFaDisposePrice((bookVal / 100).toFixed(2));
+    setFaDisposeDepositId(depositAccounts[0]?.id ?? '');
+    setFaDisposeGainId(revenueAccounts[0]?.id ?? '');
+    setFaDisposeLossId(
+      activeAccounts.find((a) => a.code === '5060')?.id ?? expenseAccounts[0]?.id ?? '',
+    );
+    setFaDisposeNote('');
+    setFaDisposeError(null);
+  };
+
+  const handleSubmitFaDispose = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!faDisposeTarget) return;
+    setFaDisposeError(null);
+    setFaDisposeSaving(true);
+    const salePriceCents = parseMoneyToCents(faDisposePrice);
+    const res = await onSellOrDisposeFixedAsset({
+      assetId: faDisposeTarget.id,
+      date: faDisposeDate,
+      salePriceCents,
+      depositAccountId: faDisposeDepositId,
+      gainAccountId: faDisposeGainId,
+      lossAccountId: faDisposeLossId,
+      note: faDisposeNote,
+    });
+    setFaDisposeSaving(false);
+    if (!res.ok) {
+      setFaDisposeError(res.error ?? 'Could not record sale/disposal.');
+      return;
+    }
+    const msg =
+      salePriceCents > 0
+        ? `Sold "${faDisposeTarget.name}" for ${formatMoney(salePriceCents, currency)} and removed it from account 1500.`
+        : `Disposed "${faDisposeTarget.name}" and removed its cost from account 1500.`;
+    setFaDisposeTarget(null);
+    setFaFeedback({ ok: true, text: msg });
   };
 
   return (
@@ -626,14 +791,34 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
                             {item.lastCountedDate}
                           </td>
                           <td className="py-3 px-4 text-right">
-                            <button
-                              type="button"
-                              aria-label={`Delete ${item.name}`}
-                              onClick={() => onDeleteInventoryItem(item.id)}
-                              className="p-1.5 text-[#6E7681] hover:text-red-400 rounded"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {item.quantity > 0 && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openInvAction(item, 'sell')}
+                                    className="px-2 py-1 text-[11px] font-medium text-emerald-300 bg-emerald-950/40 hover:bg-emerald-900/50 border border-emerald-800/60 rounded whitespace-nowrap"
+                                  >
+                                    Sell
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openInvAction(item, 'use')}
+                                    className="px-2 py-1 text-[11px] font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#2B374B] rounded whitespace-nowrap"
+                                  >
+                                    Use
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={`Delete ${item.name}`}
+                                onClick={() => onDeleteInventoryItem(item.id)}
+                                className="p-1.5 text-[#6E7681] hover:text-red-400 rounded"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -907,29 +1092,34 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
                             {formatMoney(bookValue, currency)}
                           </td>
                           <td className="py-3 px-4">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onUpdateFixedAsset(asset.id, {
-                                  status: asset.status === 'active' ? 'disposed' : 'active',
-                                })
-                              }
-                              className={`font-mono hover:underline ${
+                            <span
+                              className={`font-mono ${
                                 asset.status === 'active' ? 'text-emerald-400' : 'text-[#6E7681]'
                               }`}
                             >
                               {asset.status === 'active' ? 'Active' : 'Sold / Disposed'}
-                            </button>
+                            </span>
                           </td>
                           <td className="py-3 px-4 text-right">
-                            <button
-                              type="button"
-                              aria-label={`Delete ${asset.name}`}
-                              onClick={() => onDeleteFixedAsset(asset.id)}
-                              className="p-1.5 text-[#6E7681] hover:text-red-400 rounded"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {asset.status === 'active' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openFaDispose(asset)}
+                                  className="px-2.5 py-1 text-[11px] font-medium text-emerald-300 bg-emerald-950/40 hover:bg-emerald-900/50 border border-emerald-800/60 rounded whitespace-nowrap"
+                                >
+                                  Sell / Dispose
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={`Delete ${asset.name}`}
+                                onClick={() => onDeleteFixedAsset(asset.id)}
+                                className="p-1.5 text-[#6E7681] hover:text-red-400 rounded"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -938,6 +1128,449 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
                 </table>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Inventory Sell / Use Modal */}
+      {invActionTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={
+            invActionTarget.mode === 'sell' ? 'Sell Inventory Item' : 'Use Inventory Item'
+          }
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="w-full max-w-lg bg-[#0D1219] border border-[#242E3F] rounded-lg shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-[#1E2736]">
+              <div>
+                <h2 className="text-sm font-semibold text-[#E6EDF3] font-display flex items-center gap-2">
+                  {invActionTarget.mode === 'sell' ? (
+                    <Banknote className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <ArrowDownRight className="w-4 h-4 text-amber-400" />
+                  )}
+                  {invActionTarget.mode === 'sell' ? 'Sell Inventory' : 'Use Inventory'} —{' '}
+                  {invActionTarget.item.name}
+                </h2>
+                <p className="text-xs text-[#8B949E] mt-0.5">
+                  On hand: {invActionTarget.item.quantity} {invActionTarget.item.unit} · Cost:{' '}
+                  {formatMoney(invActionTarget.item.unitCostCents, currency)} per{' '}
+                  {invActionTarget.item.unit}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close modal"
+                onClick={() => setInvActionTarget(null)}
+                className="p-1.5 text-[#8B949E] hover:text-[#E6EDF3] rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitInvAction} className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="inv-act-qty" className="block text-xs text-[#8B949E] mb-1">
+                    Quantity {invActionTarget.mode === 'sell' ? 'Sold' : 'Used'} ({invActionTarget.item.unit})
+                  </label>
+                  <input
+                    id="inv-act-qty"
+                    type="number"
+                    step="any"
+                    min="0.01"
+                    max={invActionTarget.item.quantity}
+                    value={invActionQty}
+                    onChange={(e) => setInvActionQty(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="inv-act-date" className="block text-xs text-[#8B949E] mb-1">
+                    Date
+                  </label>
+                  <input
+                    id="inv-act-date"
+                    type="date"
+                    value={invActionDate}
+                    onChange={(e) => setInvActionDate(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              {invActionTarget.mode === 'sell' ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="inv-act-price" className="block text-xs text-[#8B949E] mb-1">
+                        Total Sale Price ({currency})
+                      </label>
+                      <input
+                        id="inv-act-price"
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={invActionPrice}
+                        onChange={(e) => setInvActionPrice(e.target.value)}
+                        placeholder="0.00"
+                        className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="inv-act-dep" className="block text-xs text-[#8B949E] mb-1">
+                        Money Received Into
+                      </label>
+                      <select
+                        id="inv-act-dep"
+                        value={invActionDepositId}
+                        onChange={(e) => setInvActionDepositId(e.target.value)}
+                        className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                      >
+                        {depositAccounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.code} · {acc.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="inv-act-inc" className="block text-xs text-[#8B949E] mb-1">
+                        Sales Income Account
+                      </label>
+                      <select
+                        id="inv-act-inc"
+                        value={invActionIncomeId}
+                        onChange={(e) => setInvActionIncomeId(e.target.value)}
+                        className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                      >
+                        {revenueAccounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.code} · {acc.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="inv-act-cogs" className="block text-xs text-[#8B949E] mb-1">
+                        Item Cost Account
+                      </label>
+                      <select
+                        id="inv-act-cogs"
+                        value={invActionExpenseId}
+                        onChange={(e) => setInvActionExpenseId(e.target.value)}
+                        className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                      >
+                        {expenseAccounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.code} · {acc.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <label htmlFor="inv-act-exp" className="block text-xs text-[#8B949E] mb-1">
+                    Expense Account (Where Cost Goes)
+                  </label>
+                  <select
+                    id="inv-act-exp"
+                    value={invActionExpenseId}
+                    onChange={(e) => setInvActionExpenseId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                  >
+                    {expenseAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.code} · {acc.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="inv-act-note" className="block text-xs text-[#8B949E] mb-1">
+                  Note (Optional)
+                </label>
+                <input
+                  id="inv-act-note"
+                  type="text"
+                  value={invActionNote}
+                  onChange={(e) => setInvActionNote(e.target.value)}
+                  placeholder={
+                    invActionTarget.mode === 'sell'
+                      ? 'e.g. Walk-in customer'
+                      : 'e.g. Used for shop order or spoiled'
+                  }
+                  className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                />
+              </div>
+
+              {(() => {
+                const qty = Math.max(0, Number.parseFloat(invActionQty) || 0);
+                const costRemoved = Math.round(qty * invActionTarget.item.unitCostCents);
+                const saleCents = parseMoneyToCents(invActionPrice);
+                const profitCents = saleCents - costRemoved;
+                return (
+                  <div className="px-3 py-2.5 text-xs bg-[#0A0E14] border border-[#1E2736] rounded text-[#8B949E] space-y-1">
+                    <div>
+                      Stock cost removed from 1300:{' '}
+                      <span className="font-mono text-[#E6EDF3]">
+                        {formatMoney(costRemoved, currency)}
+                      </span>
+                    </div>
+                    {invActionTarget.mode === 'sell' && (
+                      <div>
+                        Estimated profit:{' '}
+                        <span
+                          className={`font-mono ${
+                            profitCents >= 0 ? 'text-emerald-400' : 'text-red-400'
+                          }`}
+                        >
+                          {formatMoney(profitCents, currency, true)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {invActionError && (
+                <div
+                  role="alert"
+                  className="px-3 py-2 text-xs text-red-300 bg-red-950/40 border border-red-900/60 rounded"
+                >
+                  {invActionError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#1E2736]">
+                <button
+                  type="button"
+                  onClick={() => setInvActionTarget(null)}
+                  className="px-3.5 py-2 text-xs text-[#8B949E] hover:text-[#E6EDF3] border border-[#242E3F] rounded"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={invActionSaving}
+                  className="px-4 py-2 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded disabled:opacity-50"
+                >
+                  {invActionSaving
+                    ? 'Saving...'
+                    : invActionTarget.mode === 'sell'
+                      ? 'Record Sale'
+                      : 'Record Use'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Fixed Asset Sell / Dispose Modal */}
+      {faDisposeTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Sell or Dispose Fixed Asset"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="w-full max-w-lg bg-[#0D1219] border border-[#242E3F] rounded-lg shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-[#1E2736]">
+              <div>
+                <h2 className="text-sm font-semibold text-[#E6EDF3] font-display flex items-center gap-2">
+                  <Banknote className="w-4 h-4 text-emerald-400" />
+                  Sell or Dispose — {faDisposeTarget.name}
+                </h2>
+                <p className="text-xs text-[#8B949E] mt-0.5">
+                  Original Cost: {formatMoney(faDisposeTarget.costCents, currency)} · Current Value:{' '}
+                  {formatMoney(
+                    Math.max(0, faDisposeTarget.costCents - faDisposeTarget.accumulatedDepCents),
+                    currency,
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close modal"
+                onClick={() => setFaDisposeTarget(null)}
+                className="p-1.5 text-[#8B949E] hover:text-[#E6EDF3] rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitFaDispose} className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="fa-disp-date" className="block text-xs text-[#8B949E] mb-1">
+                    Sale / Disposal Date
+                  </label>
+                  <input
+                    id="fa-disp-date"
+                    type="date"
+                    value={faDisposeDate}
+                    onChange={(e) => setFaDisposeDate(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="fa-disp-price" className="block text-xs text-[#8B949E] mb-1">
+                    Sale Price ({currency}) — 0 if written off
+                  </label>
+                  <input
+                    id="fa-disp-price"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={faDisposePrice}
+                    onChange={(e) => setFaDisposePrice(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              {(() => {
+                const saleCents = parseMoneyToCents(faDisposePrice);
+                const diffCents = saleCents - faDisposeTarget.costCents;
+                return (
+                  <>
+                    {saleCents > 0 && (
+                      <div>
+                        <label htmlFor="fa-disp-dep" className="block text-xs text-[#8B949E] mb-1">
+                          Money Received Into
+                        </label>
+                        <select
+                          id="fa-disp-dep"
+                          value={faDisposeDepositId}
+                          onChange={(e) => setFaDisposeDepositId(e.target.value)}
+                          className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                        >
+                          {depositAccounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.code} · {acc.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {diffCents > 0 && (
+                      <div>
+                        <label htmlFor="fa-disp-gain" className="block text-xs text-[#8B949E] mb-1">
+                          Profit Account (Sold Above Cost)
+                        </label>
+                        <select
+                          id="fa-disp-gain"
+                          value={faDisposeGainId}
+                          onChange={(e) => setFaDisposeGainId(e.target.value)}
+                          className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                        >
+                          {revenueAccounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.code} · {acc.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {diffCents < 0 && (
+                      <div>
+                        <label htmlFor="fa-disp-loss" className="block text-xs text-[#8B949E] mb-1">
+                          Loss / Write-Off Account (Sold Below Cost)
+                        </label>
+                        <select
+                          id="fa-disp-loss"
+                          value={faDisposeLossId}
+                          onChange={(e) => setFaDisposeLossId(e.target.value)}
+                          className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                        >
+                          {expenseAccounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.code} · {acc.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="px-3 py-2.5 text-xs bg-[#0A0E14] border border-[#1E2736] rounded text-[#8B949E] space-y-1">
+                      <div>
+                        Removes{' '}
+                        <span className="font-mono text-[#E6EDF3]">
+                          {formatMoney(faDisposeTarget.costCents, currency)}
+                        </span>{' '}
+                        from Fixed Assets (1500) and marks item Sold / Disposed.
+                      </div>
+                      <div>
+                        Net difference vs. purchase cost:{' '}
+                        <span
+                          className={`font-mono ${
+                            diffCents >= 0 ? 'text-emerald-400' : 'text-amber-400'
+                          }`}
+                        >
+                          {formatMoney(diffCents, currency, true)}
+                        </span>
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
+
+              <div>
+                <label htmlFor="fa-disp-note" className="block text-xs text-[#8B949E] mb-1">
+                  Note (Optional)
+                </label>
+                <input
+                  id="fa-disp-note"
+                  type="text"
+                  value={faDisposeNote}
+                  onChange={(e) => setFaDisposeNote(e.target.value)}
+                  placeholder="e.g. Sold second-hand to buyer"
+                  className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                />
+              </div>
+
+              {faDisposeError && (
+                <div
+                  role="alert"
+                  className="px-3 py-2 text-xs text-red-300 bg-red-950/40 border border-red-900/60 rounded"
+                >
+                  {faDisposeError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#1E2736]">
+                <button
+                  type="button"
+                  onClick={() => setFaDisposeTarget(null)}
+                  className="px-3.5 py-2 text-xs text-[#8B949E] hover:text-[#E6EDF3] border border-[#242E3F] rounded"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={faDisposeSaving}
+                  className="px-4 py-2 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded disabled:opacity-50"
+                >
+                  {faDisposeSaving ? 'Saving...' : 'Confirm & Post Entry'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

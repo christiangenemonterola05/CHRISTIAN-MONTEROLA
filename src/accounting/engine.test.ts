@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   buildClosingEntry,
   buildCsvString,
+  buildFixedAssetSaleLines,
+  buildInventorySaleLines,
+  buildInventoryUseLines,
   buildReversalEntry,
   computeAuditChecksum,
   computeBalanceSheet,
@@ -555,3 +558,145 @@ test('syncHelpers accurately detects unsynced local data, missing core accounts,
   assert.equal(toSafeFirestoreId('bud-2026-12:5020', 'bud'), 'bud-2026-12-5020');
 });
 
+test('selling and using inventory generates balanced entries and classifies inventory cash under operating', () => {
+  const accounts = createCleanAccounts('test-user');
+  const bank = accounts.find((a) => a.code === '1020')!;
+  const inventoryAcc = accounts.find((a) => a.code === '1300')!;
+  const otherInc = accounts.find((a) => a.code === '4020')!;
+  const cogs = accounts.find((a) => a.code === '5070')!;
+  const suppliesExp = accounts.find((a) => a.code === '5020')!;
+
+  const saleLines = buildInventorySaleLines({
+    itemName: 'Coffee Beans',
+    unit: 'bag',
+    quantitySold: 2,
+    saleTotalCents: 150000, // ₱1,500 received
+    costRemovedCents: 90000, // ₱900 cost
+    depositAcc: bank,
+    incomeAcc: otherInc,
+    inventoryAcc,
+    cogsAcc: cogs,
+  });
+  assert.equal(validateJournalEntryLines(saleLines, accounts, 'PHP').valid, true);
+
+  const useLines = buildInventoryUseLines({
+    itemName: 'Coffee Beans',
+    unit: 'bag',
+    quantityUsed: 1,
+    costUsedCents: 45000,
+    inventoryAcc,
+    expenseAcc: suppliesExp,
+    note: 'Used for tasting',
+  });
+  assert.equal(validateJournalEntryLines(useLines, accounts, 'PHP').valid, true);
+
+  const entries: JournalEntry[] = [
+    {
+      id: 'je-sale',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1001',
+      date: '2026-12-10',
+      period: '2026-12',
+      memo: 'Sold Coffee Beans',
+      reference: 'CB-01',
+      source: 'inventory_adjust',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 240000,
+      lines: saleLines,
+    },
+    {
+      id: 'je-use',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1002',
+      date: '2026-12-10',
+      period: '2026-12',
+      memo: 'Used Coffee Beans',
+      reference: 'CB-01',
+      source: 'inventory_adjust',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 45000,
+      lines: useLines,
+    },
+  ];
+
+  const cf = computeCashFlowStatement(accounts, entries, '2026-12');
+  assert.equal(cf.operatingCents, 150000);
+  assert.equal(cf.investingCents, 0);
+
+  const pnl = computeIncomeStatement(accounts, entries, '2026-12');
+  assert.equal(pnl.totalRevenueCents, 150000);
+  assert.equal(pnl.totalExpenseCents, 135000);
+  assert.equal(pnl.netIncomeCents, 15000);
+});
+
+test('selling or disposing fixed assets balances cost, proceeds, gain/loss, and investing cash flow', () => {
+  const accounts = createCleanAccounts('test-user');
+  const bank = accounts.find((a) => a.code === '1020')!;
+  const fixedAssetAcc = accounts.find((a) => a.code === '1500')!;
+  const gainAcc = accounts.find((a) => a.code === '4020')!;
+  const lossAcc = accounts.find((a) => a.code === '5060')!;
+
+  // Sold below cost (₱30,000 cost, sold for ₱22,000 -> ₱8,000 loss)
+  const lossLines = buildFixedAssetSaleLines({
+    assetName: 'Laptop',
+    costCents: 3000000,
+    salePriceCents: 2200000,
+    fixedAssetAcc,
+    depositAcc: bank,
+    gainAcc,
+    lossAcc,
+  });
+  const lossCheck = validateJournalEntryLines(lossLines, accounts, 'PHP');
+  assert.equal(lossCheck.valid, true);
+  assert.equal(lossCheck.totalDebitCents, 3000000);
+
+  // Sold above cost (₱30,000 cost, sold for ₱35,000 -> ₱5,000 profit)
+  const gainLines = buildFixedAssetSaleLines({
+    assetName: 'Camera',
+    costCents: 3000000,
+    salePriceCents: 3500000,
+    fixedAssetAcc,
+    depositAcc: bank,
+    gainAcc,
+    lossAcc,
+  });
+  const gainCheck = validateJournalEntryLines(gainLines, accounts, 'PHP');
+  assert.equal(gainCheck.valid, true);
+  assert.equal(gainCheck.totalDebitCents, 3500000);
+
+  // Written off for ₱0
+  const writeOffLines = buildFixedAssetSaleLines({
+    assetName: 'Broken Chair',
+    costCents: 500000,
+    salePriceCents: 0,
+    fixedAssetAcc,
+    depositAcc: bank,
+    gainAcc,
+    lossAcc,
+  });
+  assert.equal(validateJournalEntryLines(writeOffLines, accounts, 'PHP').valid, true);
+
+  const cf = computeCashFlowStatement(
+    accounts,
+    [
+      {
+        id: 'je-fa-sale',
+        ownerId: 'test-user',
+        entryNumber: 'JE-2026-1003',
+        date: '2026-12-10',
+        period: '2026-12',
+        memo: 'Sold Laptop',
+        reference: 'FA-1',
+        source: 'asset_purchase',
+        status: 'posted',
+        reconciled: false,
+        totalCents: 3000000,
+        lines: lossLines,
+      },
+    ],
+    '2026-12',
+  );
+  assert.equal(cf.investingCents, 2200000);
+});
