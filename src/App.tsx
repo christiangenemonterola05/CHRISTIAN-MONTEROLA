@@ -64,6 +64,7 @@ export default function App() {
     user,
     cloudLoading,
     syncingLocal,
+    clearingData,
     authError,
     cloudError,
     localSyncSummary,
@@ -258,36 +259,45 @@ export default function App() {
                 <LogIn className="w-3.5 h-3.5" />
                 Sign in with Google
               </button>
-              {!confirmClear ? (
+            </div>
+          )}
+
+          {!confirmClear ? (
+            <button
+              type="button"
+              disabled={clearingData}
+              onClick={() => setConfirmClear(true)}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] text-[#6E7681] hover:text-red-300 transition-colors whitespace-nowrap disabled:opacity-50"
+            >
+              <RotateCcw className="w-3 h-3" />
+              {clearingData ? 'Clearing Data...' : 'Clear All Data'}
+            </button>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="text-[11px] text-[#8B949E]">
+                Delete all entries, budgets, assets, and stock?
+              </div>
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setConfirmClear(true)}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] text-[#6E7681] hover:text-[#E6EDF3] transition-colors whitespace-nowrap"
+                  disabled={clearingData}
+                  onClick={async () => {
+                    await clearAllData();
+                    setConfirmClear(false);
+                  }}
+                  className="flex-1 px-2 py-1 text-[11px] font-medium text-red-300 bg-red-950/50 border border-red-800/60 hover:bg-red-900/50 rounded disabled:opacity-50"
                 >
-                  <RotateCcw className="w-3 h-3" />
-                  Clear All Data
+                  {clearingData ? 'Clearing...' : 'Confirm Clear'}
                 </button>
-              ) : (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      clearAllData();
-                      setConfirmClear(false);
-                    }}
-                    className="flex-1 px-2 py-1 text-[11px] font-medium text-red-300 bg-red-950/50 border border-red-800/60 hover:bg-red-900/50 rounded"
-                  >
-                    Confirm Clear
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmClear(false)}
-                    className="px-2 py-1 text-[11px] text-[#8B949E] border border-[#242E3F] rounded hover:text-[#E6EDF3]"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              )}
+                <button
+                  type="button"
+                  disabled={clearingData}
+                  onClick={() => setConfirmClear(false)}
+                  className="px-2 py-1 text-[11px] text-[#8B949E] border border-[#242E3F] rounded hover:text-[#E6EDF3] disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           )}
 
@@ -377,6 +387,39 @@ export default function App() {
                     Sign in with Google
                   </button>
                 </>
+              )}
+              {!confirmClear ? (
+                <button
+                  type="button"
+                  disabled={clearingData}
+                  onClick={() => setConfirmClear(true)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] text-[#6E7681] hover:text-red-300 transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  {clearingData ? 'Clearing Data...' : 'Clear All Data'}
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={clearingData}
+                    onClick={async () => {
+                      await clearAllData();
+                      setConfirmClear(false);
+                    }}
+                    className="flex-1 px-2 py-1 text-[11px] font-medium text-red-300 bg-red-950/50 border border-red-800/60 rounded disabled:opacity-50"
+                  >
+                    {clearingData ? 'Clearing...' : 'Confirm Clear'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clearingData}
+                    onClick={() => setConfirmClear(false)}
+                    className="px-2 py-1 text-[11px] text-[#8B949E] border border-[#242E3F] rounded"
+                  >
+                    Cancel
+                  </button>
+                </div>
               )}
               {(authError || cloudError) && (
                 <div role="alert" className="text-[11px] text-red-400 break-words">

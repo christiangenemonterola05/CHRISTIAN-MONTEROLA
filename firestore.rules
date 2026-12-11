@@ -219,7 +219,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'subtype', 'isActive', 'updatedAt']);
-        allow delete: if false;
+        allow delete: if isValidId(userId) && isValidId(accountId) && isVerifiedOwner(userId);
       }
 
       match /journalEntries/{entryId} {
@@ -245,7 +245,7 @@ service cloud.firestore {
             (existing().status == 'posted' && incoming().status == 'voided' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
             (existing().status == 'posted' && incoming().status == 'posted' && incoming().diff(existing()).affectedKeys().hasOnly(['reconciled', 'updatedAt']))
           );
-        allow delete: if false;
+        allow delete: if isValidId(userId) && isValidId(entryId) && isVerifiedOwner(userId);
       }
 
       match /budgets/{budgetId} {
@@ -296,7 +296,8 @@ service cloud.firestore {
           && isValidClosedPeriod(incoming(), userId)
           && incoming().closedAt == request.time
           && workspaceExists(userId);
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(periodId) && isVerifiedOwner(userId);
       }
 
       match /auditLogs/{logId} {

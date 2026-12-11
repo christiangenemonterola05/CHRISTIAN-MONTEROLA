@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -148,6 +149,7 @@ export function useLedgerStore() {
   const [user, setUser] = useState<User | null>(null);
   const [cloudLoading, setCloudLoading] = useState(false);
   const [syncingLocal, setSyncingLocal] = useState(false);
+  const [clearingData, setClearingData] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [pendingLocalSummary, setPendingLocalSummary] =
@@ -2682,18 +2684,117 @@ export function useLedgerStore() {
     await signOutUser();
   }, []);
 
-  const clearAllData = useCallback(() => {
-    if (user) return;
-    const fresh = createFreshWorkspace();
-    saveLocalWorkspace(fresh);
-    setWorkspace(fresh);
-  }, [user]);
+  const clearAllData = useCallback(async (): Promise<StoreActionResult> => {
+    const freshLocal = createFreshWorkspace();
+    saveLocalWorkspace(freshLocal);
+    setPendingLocalSummary(EMPTY_LOCAL_SUMMARY);
+
+    if (!user) {
+      setWorkspace(freshLocal);
+      return { ok: true };
+    }
+
+    setClearingData(true);
+    setCloudError(null);
+    try {
+      const subcollections = [
+        'journalEntries',
+        'budgets',
+        'reconciliationItems',
+        'closedPeriods',
+        'fixedAssets',
+        'inventoryItems',
+        'accounts',
+      ] as const;
+
+      const snapshots = await Promise.all(
+        subcollections.map((subName) =>
+          getDocs(
+            query(
+              collection(db, 'users', user.uid, subName),
+              where('ownerId', '==', user.uid),
+            ),
+          ),
+        ),
+      );
+
+      const deleteOps: Array<(batch: WriteBatch) => void> = [];
+      for (const snap of snapshots) {
+        for (const docSnap of snap.docs) {
+          deleteOps.push((batch) => batch.delete(docSnap.ref));
+        }
+      }
+
+      if (deleteOps.length > 0) {
+        await runChunkedWrites(deleteOps);
+      }
+
+      const cleanAccounts = createCleanAccounts(user.uid);
+      const restoreOps: Array<(batch: WriteBatch) => void> = cleanAccounts.map((acc) => (batch) =>
+        batch.set(doc(db, 'users', user.uid, 'accounts', acc.id), {
+          ownerId: user.uid,
+          code: acc.code,
+          name: acc.name,
+          type: acc.type,
+          normalBalance: acc.normalBalance,
+          subtype: acc.subtype,
+          isCash: acc.isCash,
+          isActive: acc.isActive,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      restoreOps.push((batch) =>
+        batch.update(doc(db, 'users', user.uid), {
+          baseCurrency: 'PHP',
+          seededDemo: false,
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      const auditLog = makeNextAuditLog(
+        workspaceRef.current.auditLogs,
+        'RESET_WORKSPACE',
+        'UserWorkspace',
+        user.uid,
+        'Cleared all transactions, budgets, reconciliation items, fixed assets, and inventory to start fresh.',
+      );
+      restoreOps.push((batch) =>
+        batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+          ownerId: user.uid,
+          sequence: auditLog.sequence,
+          action: auditLog.action,
+          entityType: auditLog.entityType,
+          entityId: auditLog.entityId,
+          summary: auditLog.summary,
+          actorEmail: auditLog.actorEmail,
+          previousHash: auditLog.previousHash,
+          checksum: auditLog.checksum,
+          createdAt: serverTimestamp(),
+        }),
+      );
+
+      await runChunkedWrites(restoreOps);
+      return { ok: true };
+    } catch (error) {
+      const msg =
+        error instanceof Error
+          ? error.message
+          : 'Could not clear your online data. Please try again.';
+      setCloudError(msg);
+      return { ok: false, error: msg };
+    } finally {
+      setClearingData(false);
+    }
+  }, [user, makeNextAuditLog]);
 
   return {
     authReady,
     user,
     cloudLoading,
     syncingLocal,
+    clearingData,
     authError,
     cloudError,
     localSyncSummary,

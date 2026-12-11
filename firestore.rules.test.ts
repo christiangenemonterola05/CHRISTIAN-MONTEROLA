@@ -26,9 +26,12 @@ test('every blueprint collection has a dedicated match block and validation help
   }
 });
 
-test('auditLogs and closedPeriods are strictly immutable (no update or delete)', () => {
+test('auditLogs are strictly immutable and closedPeriods forbid updates while scoping deletes to verified owner', () => {
   assert.match(rules, /match\s+\/auditLogs\/\{logId\}[\s\S]*?allow\s+update,\s*delete:\s*if\s*false;/);
-  assert.match(rules, /match\s+\/closedPeriods\/\{periodId\}[\s\S]*?allow\s+update,\s*delete:\s*if\s*false;/);
+  assert.match(rules, /match\s+\/closedPeriods\/\{periodId\}[\s\S]*?allow\s+update:\s*if\s*false;/);
+  assert.match(rules, /match\s+\/closedPeriods\/\{periodId\}[\s\S]*?allow\s+delete:\s*if\s*isValidId\(userId\)\s*&&\s*isValidId\(periodId\)\s*&&\s*isVerifiedOwner\(userId\);/);
+  assert.match(rules, /match\s+\/journalEntries\/\{entryId\}[\s\S]*?allow\s+delete:\s*if\s*isValidId\(userId\)\s*&&\s*isValidId\(entryId\)\s*&&\s*isVerifiedOwner\(userId\);/);
+  assert.match(rules, /match\s+\/accounts\/\{accountId\}[\s\S]*?allow\s+delete:\s*if\s*isValidId\(userId\)\s*&&\s*isValidId\(accountId\)\s*&&\s*isVerifiedOwner\(userId\);/);
 });
 
 test('no blanket list queries or missing email_verified checks', () => {
