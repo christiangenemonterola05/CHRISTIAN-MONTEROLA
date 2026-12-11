@@ -120,9 +120,13 @@
           "type": "string",
           "maxLength": 64
         },
+        "receiptNote": {
+          "type": "string",
+          "maxLength": 300
+        },
         "source": {
           "type": "string",
-          "enum": ["manual", "quick_expense", "quick_income", "payable_payment", "asset_purchase", "inventory_adjust", "reconciliation", "closing", "reversal"],
+          "enum": ["manual", "quick_expense", "quick_income", "payable_payment", "asset_purchase", "depreciation", "inventory_adjust", "reconciliation", "closing", "reversal"],
           "maxLength": 24
         },
         "status": {
@@ -435,6 +439,58 @@
         }
       },
       "required": ["ownerId", "sku", "name", "unit", "quantity", "reorderLevel", "unitCostCents", "lastCountedDate", "createdAt", "updatedAt"]
+    },
+    "RecurringBill": {
+      "title": "RecurringBill",
+      "description": "Recurring monthly bill or income reminder that can be logged with one click.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "dueDay": {
+          "type": "integer"
+        },
+        "amountCents": {
+          "type": "integer"
+        },
+        "targetAccountId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "paymentAccountId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "lastLoggedPeriod": {
+          "type": "string",
+          "maxLength": 7
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "dueDay", "amountCents", "targetAccountId", "paymentAccountId", "notes", "isActive", "lastLoggedPeriod", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -473,6 +529,10 @@
     "/users/{userId}/inventoryItems/{itemId}": {
       "schema": { "$ref": "#/entities/InventoryItem" },
       "description": "User-scoped inventory stock counts and unit costs."
+    },
+    "/users/{userId}/recurringBills/{billId}": {
+      "schema": { "$ref": "#/entities/RecurringBill" },
+      "description": "User-scoped recurring monthly bill and income schedules."
     }
   }
 }

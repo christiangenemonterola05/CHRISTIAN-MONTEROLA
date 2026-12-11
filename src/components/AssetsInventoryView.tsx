@@ -14,6 +14,7 @@ import {
 import {
   computeFixedAssetSummary,
   computeInventorySummary,
+  computeMonthlyDepreciationBatch,
   formatMoney,
   getDefaultDateForPeriod,
   parseMoneyToCents,
@@ -58,6 +59,10 @@ interface AssetsInventoryViewProps {
     gainAccountId?: string;
     lossAccountId?: string;
     note?: string;
+  }) => Promise<StoreActionResult>;
+  onPostMonthlyDepreciation: (input: {
+    date: string;
+    assetIds?: string[];
   }) => Promise<StoreActionResult>;
   onDeleteFixedAsset: (assetId: string) => Promise<void>;
   onAddInventoryItem: (input: {
@@ -106,6 +111,7 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
   onAddFixedAsset,
   onUpdateFixedAsset,
   onSellOrDisposeFixedAsset,
+  onPostMonthlyDepreciation,
   onDeleteFixedAsset,
   onAddInventoryItem,
   onUpdateInventoryCount,
@@ -162,9 +168,13 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
 
   const assetSummary = useMemo(() => computeFixedAssetSummary(fixedAssets), [fixedAssets]);
   const invSummary = useMemo(() => computeInventorySummary(inventoryItems), [inventoryItems]);
+  const pendingMonthlyDep = useMemo(
+    () => computeMonthlyDepreciationBatch(fixedAssets),
+    [fixedAssets],
+  );
 
   const invDiffCents = invSummary.totalValueCents - ledgerInventoryCents;
-  const assetDiffCents = assetSummary.totalCostCents - ledgerFixedAssetCents;
+  const assetDiffCents = assetSummary.totalBookValueCents - ledgerFixedAssetCents;
 
   // Inventory form state
   const [invSku, setInvSku] = useState('');
@@ -841,7 +851,7 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
                 <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
               )}
               <span className="text-[#E6EDF3]">
-                Fixed Asset Register vs. Account 1500:{' '}
+                Fixed Asset Current Value vs. Account 1500:{' '}
                 <span
                   className={`font-mono font-medium ${
                     assetDiffCents === 0 ? 'text-emerald-400' : 'text-amber-400'
@@ -853,9 +863,31 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
                 </span>
               </span>
             </div>
-            <span className="text-[#6E7681]">
-              Track equipment, vehicles, computers, or furniture you own
-            </span>
+            <div className="flex flex-wrap items-center gap-3">
+              {pendingMonthlyDep.items.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setFaFeedback(null);
+                    const res = await onPostMonthlyDepreciation({ date: todayStr });
+                    setFaFeedback({
+                      ok: res.ok,
+                      text:
+                        res.message ??
+                        res.error ??
+                        'Posted monthly depreciation to your books.',
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-300 bg-emerald-950/50 hover:bg-emerald-900/50 border border-emerald-800/60 rounded transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Post Monthly Depreciation ({formatMoney(pendingMonthlyDep.totalChargeCents, currency)})
+                </button>
+              )}
+              <span className="text-[#6E7681]">
+                Track equipment, vehicles, computers, or furniture you own
+              </span>
+            </div>
           </div>
 
           {/* Add Fixed Asset Form */}
@@ -1075,14 +1107,26 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums text-[#8B949E]">
                             <div>{formatMoney(asset.accumulatedDepCents, currency)}</div>
-                            {monthlyDep > 0 && asset.status === 'active' && (
+                            {monthlyDep > 0 && asset.status === 'active' && asset.costCents - asset.salvageValueCents - asset.accumulatedDepCents > 0 && (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  onUpdateFixedAsset(asset.id, {
-                                    accumulatedDepCents: asset.accumulatedDepCents + monthlyDep,
-                                  })
-                                }
+                                onClick={async () => {
+                                  setFaFeedback(null);
+                                  const res = await onPostMonthlyDepreciation({
+                                    date: todayStr,
+                                    assetIds: [asset.id],
+                                  });
+                                  if (!res.ok) {
+                                    await onUpdateFixedAsset(asset.id, {
+                                      accumulatedDepCents: asset.accumulatedDepCents + monthlyDep,
+                                    });
+                                  } else {
+                                    setFaFeedback({
+                                      ok: true,
+                                      text: res.message ?? `Posted 1 month depreciation for ${asset.name}.`,
+                                    });
+                                  }
+                                }}
                                 className="text-[11px] text-emerald-400 hover:underline"
                               >
                                 +1 mo ({formatMoney(monthlyDep, currency)})

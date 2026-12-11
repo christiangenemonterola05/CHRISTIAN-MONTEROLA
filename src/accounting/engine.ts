@@ -661,6 +661,18 @@ export function getDefaultDateForPeriod(period: string, now: Date = new Date()):
   return `${period}-01`;
 }
 
+export function getDateForPeriodAndDay(period: string, dueDay: number): string {
+  const [yStr, mStr] = period.split('-');
+  const year = Number.parseInt(yStr, 10);
+  const month = Number.parseInt(mStr, 10);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) {
+    return `${period}-01`;
+  }
+  const maxDay = new Date(year, month, 0).getDate();
+  const clamped = Math.min(maxDay, Math.max(1, Math.round(dueDay || 1)));
+  return `${period}-${String(clamped).padStart(2, '0')}`;
+}
+
 export function computeMonthlyTrends(
   accounts: Account[],
   entries: JournalEntry[],
@@ -1062,16 +1074,65 @@ export function buildInventorySaleLines(params: {
   return lines;
 }
 
+export interface DepreciationChargeItem {
+  assetId: string;
+  assetName: string;
+  chargeCents: number;
+  nextAccumulatedDepCents: number;
+}
+
+export function computeMonthlyDepreciationBatch(
+  assets: FixedAsset[],
+  onlyAssetIds?: string[],
+): { items: DepreciationChargeItem[]; totalChargeCents: number } {
+  const idFilter = onlyAssetIds ? new Set(onlyAssetIds) : null;
+  const items: DepreciationChargeItem[] = [];
+  let totalChargeCents = 0;
+
+  for (const asset of assets) {
+    if (asset.status !== 'active') continue;
+    if (idFilter && !idFilter.has(asset.id)) continue;
+    if (asset.usefulLifeMonths <= 0) continue;
+
+    const depreciableTotal = Math.max(0, asset.costCents - asset.salvageValueCents);
+    const remaining = Math.max(0, depreciableTotal - asset.accumulatedDepCents);
+    if (remaining <= 0) continue;
+
+    const monthlyRaw = Math.round(depreciableTotal / asset.usefulLifeMonths);
+    const chargeCents = Math.min(remaining, Math.max(1, monthlyRaw));
+    items.push({
+      assetId: asset.id,
+      assetName: asset.name,
+      chargeCents,
+      nextAccumulatedDepCents: asset.accumulatedDepCents + chargeCents,
+    });
+    totalChargeCents += chargeCents;
+  }
+
+  return { items, totalChargeCents };
+}
+
 export function buildFixedAssetSaleLines(params: {
   assetName: string;
   costCents: number;
+  accumulatedDepCents?: number;
   salePriceCents: number;
   fixedAssetAcc: Account;
   depositAcc?: Account;
   gainAcc?: Account;
   lossAcc?: Account;
 }): JournalLine[] {
-  const { assetName, costCents, salePriceCents, fixedAssetAcc, depositAcc, gainAcc, lossAcc } = params;
+  const {
+    assetName,
+    costCents,
+    accumulatedDepCents = 0,
+    salePriceCents,
+    fixedAssetAcc,
+    depositAcc,
+    gainAcc,
+    lossAcc,
+  } = params;
+  const carryingValueCents = Math.max(0, costCents - Math.max(0, accumulatedDepCents));
   const lines: JournalLine[] = [];
 
   if (salePriceCents > 0 && depositAcc) {
@@ -1085,30 +1146,32 @@ export function buildFixedAssetSaleLines(params: {
     });
   }
 
-  lines.push({
-    accountId: fixedAssetAcc.id,
-    accountCode: fixedAssetAcc.code,
-    accountName: fixedAssetAcc.name,
-    debitCents: 0,
-    creditCents: costCents,
-    memo: `Remove sold/disposed asset: ${assetName}`.slice(0, 120),
-  });
+  if (carryingValueCents > 0) {
+    lines.push({
+      accountId: fixedAssetAcc.id,
+      accountCode: fixedAssetAcc.code,
+      accountName: fixedAssetAcc.name,
+      debitCents: 0,
+      creditCents: carryingValueCents,
+      memo: `Remove sold/disposed asset: ${assetName}`.slice(0, 120),
+    });
+  }
 
-  if (salePriceCents > costCents && gainAcc) {
+  if (salePriceCents > carryingValueCents && gainAcc) {
     lines.push({
       accountId: gainAcc.id,
       accountCode: gainAcc.code,
       accountName: gainAcc.name,
       debitCents: 0,
-      creditCents: salePriceCents - costCents,
+      creditCents: salePriceCents - carryingValueCents,
       memo: `Profit from selling ${assetName}`.slice(0, 120),
     });
-  } else if (salePriceCents < costCents && lossAcc) {
+  } else if (salePriceCents < carryingValueCents && lossAcc) {
     lines.push({
       accountId: lossAcc.id,
       accountCode: lossAcc.code,
       accountName: lossAcc.name,
-      debitCents: costCents - salePriceCents,
+      debitCents: carryingValueCents - salePriceCents,
       creditCents: 0,
       memo:
         salePriceCents === 0

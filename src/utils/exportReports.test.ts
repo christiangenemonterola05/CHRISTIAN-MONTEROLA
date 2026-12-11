@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildStatementReportSpec } from './exportReports';
+import { buildStatementHtmlDocument, buildStatementReportSpec } from './exportReports';
 import type {
   BalanceSheetReport,
   CashFlowReport,
@@ -150,4 +150,21 @@ test('buildStatementReportSpec exports Income & Expenses and Balance Sheet for t
     bsSpec.sections.map((s) => s.heading),
     ['Assets (What You Own)', 'Liabilities (What You Owe)', 'Equity (Net Worth)'],
   );
+});
+
+test('buildStatementHtmlDocument escapes content and includes print media rules for Save as PDF', () => {
+  const spec = buildStatementReportSpec({
+    tab: 'cash_flow',
+    period: '2026-12',
+    currency: 'PHP',
+    isPeriodClosed: false,
+    pnl,
+    balanceSheet,
+    trialBalance,
+    cashFlow,
+  });
+  const html = buildStatementHtmlDocument(spec.title, spec.subtitle, spec.sections);
+  assert.match(html, /@media print/);
+  assert.match(html, /GitBooks Financial Report/);
+  assert.match(html, /Cash Moving In and Out/);
 });

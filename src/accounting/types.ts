@@ -32,6 +32,7 @@ export type JournalSource =
   | 'quick_income'
   | 'payable_payment'
   | 'asset_purchase'
+  | 'depreciation'
   | 'inventory_adjust'
   | 'reconciliation'
   | 'closing'
@@ -47,6 +48,7 @@ export interface JournalEntry {
   period: string; // YYYY-MM
   memo: string;
   reference: string;
+  receiptNote?: string;
   source: JournalSource;
   status: JournalStatus;
   reconciled: boolean;
@@ -138,6 +140,21 @@ export interface InventoryItem {
   reorderLevel: number;
   unitCostCents: number;
   lastCountedDate: string; // YYYY-MM-DD
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface RecurringBill {
+  id: string;
+  ownerId: string;
+  name: string;
+  dueDay: number; // 1..31
+  amountCents: number;
+  targetAccountId: string;
+  paymentAccountId: string;
+  notes: string;
+  isActive: boolean;
+  lastLoggedPeriod: string; // '' or YYYY-MM
   createdAt?: string;
   updatedAt?: string;
 }
@@ -239,4 +256,5 @@ export interface WorkspaceState {
   auditLogs: AuditLogEntry[];
   fixedAssets: FixedAsset[];
   inventoryItems: InventoryItem[];
+  recurringBills?: RecurringBill[];
 }

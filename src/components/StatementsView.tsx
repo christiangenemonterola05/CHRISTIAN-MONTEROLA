@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Download, FileCode2, Lock } from 'lucide-react';
+import { CheckCircle2, Download, FileCode2, Lock, Printer } from 'lucide-react';
 import { formatMoney, formatPeriodLabel } from '../accounting/engine';
 import type {
   BalanceSheetReport,
@@ -14,6 +14,7 @@ import {
   downloadCsvReport,
   downloadHtmlStatementReport,
   downloadJsonReport,
+  printHtmlStatementReport,
   type StatementTab,
 } from '../utils/exportReports';
 
@@ -151,6 +152,21 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
     await onRecordExport(spec.recordName, 'HTML', period);
   };
 
+  const handlePrintPdf = async () => {
+    const spec = buildStatementReportSpec({
+      tab: activeTab,
+      period,
+      currency,
+      isPeriodClosed,
+      pnl,
+      balanceSheet,
+      trialBalance,
+      cashFlow,
+    });
+    printHtmlStatementReport(spec.title, spec.subtitle, spec.sections);
+    await onRecordExport(spec.recordName, 'PDF', period);
+  };
+
   return (
     <div className="space-y-4">
       {/* Top Toolbar */}
@@ -195,6 +211,14 @@ export const StatementsView: React.FC<StatementsViewProps> = ({
           >
             <Download className="w-3.5 h-3.5" />
             Download Report
+          </button>
+          <button
+            type="button"
+            onClick={handlePrintPdf}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#242E3F] rounded whitespace-nowrap shrink-0"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            Print / Save as PDF
           </button>
           <button
             type="button"

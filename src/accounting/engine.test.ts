@@ -15,10 +15,12 @@ import {
   computeFixedAssetSummary,
   computeIncomeStatement,
   computeInventorySummary,
+  computeMonthlyDepreciationBatch,
   computeRealTimeCashOutflowCents,
   computeTrialBalance,
   formatMoney,
   getCurrentPeriod,
+  getDateForPeriodAndDay,
   getDefaultDateForPeriod,
   runAutoReconciliation,
   shiftPeriod,
@@ -27,7 +29,9 @@ import {
 } from './engine';
 import { createCleanAccounts, createFreshWorkspace } from './seedData';
 import {
+  buildWorkspaceBackupPayload,
   findMissingCoreAccounts,
+  parseWorkspaceBackupJson,
   summarizeUnsyncedLocalData,
   toSafeFirestoreId,
 } from './syncHelpers';
@@ -208,7 +212,7 @@ function makeTestFixture() {
 test('fresh workspace starts clean with PHP currency and zero sample transactions', () => {
   const fresh = createFreshWorkspace();
   assert.equal(fresh.baseCurrency, 'PHP');
-  assert.equal(fresh.accounts.length, 20);
+  assert.equal(fresh.accounts.length, 21);
   assert.equal(fresh.journalEntries.length, 0);
   assert.equal(fresh.budgets.length, 0);
   assert.equal(fresh.reconciliationItems.length, 0);
@@ -719,4 +723,102 @@ test('rolling period helpers handle Dec 2026 -> Jan 2027 rollover cleanly', () =
 
   assert.equal(shiftPeriod('2026-12', 1), '2027-01');
   assert.equal(shiftPeriod('2027-01', -1), '2026-12');
+});
+
+test('getDateForPeriodAndDay clamps due days cleanly across short months like February', () => {
+  assert.equal(getDateForPeriodAndDay('2027-02', 31), '2027-02-28');
+  assert.equal(getDateForPeriodAndDay('2028-02', 31), '2028-02-29'); // leap year
+  assert.equal(getDateForPeriodAndDay('2026-12', 15), '2026-12-15');
+  assert.equal(getDateForPeriodAndDay('2026-12', 0), '2026-12-01');
+});
+
+test('computeMonthlyDepreciationBatch and fixed asset sale with accumulated depreciation balance cleanly', () => {
+  const accounts = createCleanAccounts('test-user');
+  const bank = accounts.find((a) => a.code === '1020')!;
+  const fixedAssetAcc = accounts.find((a) => a.code === '1500')!;
+  const gainAcc = accounts.find((a) => a.code === '4020')!;
+  const lossAcc = accounts.find((a) => a.code === '5060')!;
+
+  const assets: FixedAsset[] = [
+    {
+      id: 'fa-printer',
+      ownerId: 'test-user',
+      name: 'Printer',
+      category: 'Equipment',
+      purchaseDate: '2026-12-01',
+      costCents: 1200000, // ₱12,000
+      usefulLifeMonths: 12,
+      salvageValueCents: 0,
+      accumulatedDepCents: 0,
+      status: 'active',
+      notes: '',
+    },
+    {
+      id: 'fa-old',
+      ownerId: 'test-user',
+      name: 'Old Desk',
+      category: 'Furniture',
+      purchaseDate: '2024-01-01',
+      costCents: 500000,
+      usefulLifeMonths: 12,
+      salvageValueCents: 0,
+      accumulatedDepCents: 500000, // fully depreciated
+      status: 'active',
+      notes: '',
+    },
+  ];
+
+  const batch = computeMonthlyDepreciationBatch(assets);
+  assert.equal(batch.items.length, 1);
+  assert.equal(batch.items[0].assetId, 'fa-printer');
+  assert.equal(batch.items[0].chargeCents, 100000); // ₱1,000/mo
+  assert.equal(batch.totalChargeCents, 100000);
+
+  // Selling Printer after ₱1,000 accumulated depreciation (carrying value = ₱11,000) for ₱11,500 -> ₱500 profit
+  const saleLines = buildFixedAssetSaleLines({
+    assetName: 'Printer',
+    costCents: 1200000,
+    accumulatedDepCents: 100000,
+    salePriceCents: 1150000,
+    fixedAssetAcc,
+    depositAcc: bank,
+    gainAcc,
+    lossAcc,
+  });
+  const check = validateJournalEntryLines(saleLines, accounts, 'PHP');
+  assert.equal(check.valid, true);
+  assert.equal(check.totalDebitCents, 1150000);
+});
+
+test('buildWorkspaceBackupPayload and parseWorkspaceBackupJson round-trip and reject invalid JSON', () => {
+  const ws = createFreshWorkspace('user-a');
+  ws.accounts = ws.accounts.filter((a) => a.code !== '5080'); // simulate older backup missing 5080
+  ws.recurringBills = [
+    {
+      id: 'rb-1',
+      ownerId: 'user-a',
+      name: 'Internet Fiber',
+      dueDay: 15,
+      amountCents: 189900,
+      targetAccountId: 'acc-5030',
+      paymentAccountId: 'acc-1020',
+      notes: '',
+      isActive: true,
+      lastLoggedPeriod: '',
+    },
+  ];
+
+  const payload = buildWorkspaceBackupPayload(ws);
+  assert.equal(payload.app, 'GitBooks');
+
+  const restored = parseWorkspaceBackupJson(JSON.stringify(payload), 'user-b');
+  assert.equal(restored.ok, true);
+  if (restored.ok) {
+    assert.equal(restored.workspace.accounts.some((a) => a.code === '5080'), true);
+    assert.equal(restored.workspace.recurringBills?.[0]?.ownerId, 'user-b');
+    assert.equal(restored.workspace.recurringBills?.[0]?.name, 'Internet Fiber');
+  }
+
+  const invalid = parseWorkspaceBackupJson('{"not":"valid"}', 'user-b');
+  assert.equal(invalid.ok, false);
 });

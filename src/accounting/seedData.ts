@@ -31,6 +31,7 @@ export function createCleanAccounts(ownerId = 'local-workspace'): Account[] {
     { id: 'acc-5050', ownerId, code: '5050', name: 'Subscriptions & Apps', type: 'expense', normalBalance: 'debit', subtype: 'Personal', isCash: false, isActive: true },
     { id: 'acc-5060', ownerId, code: '5060', name: 'Bank Fees', type: 'expense', normalBalance: 'debit', subtype: 'Fees', isCash: false, isActive: true },
     { id: 'acc-5070', ownerId, code: '5070', name: 'Cost of Items Sold', type: 'expense', normalBalance: 'debit', subtype: 'Inventory Cost', isCash: false, isActive: true },
+    { id: 'acc-5080', ownerId, code: '5080', name: 'Asset Depreciation', type: 'expense', normalBalance: 'debit', subtype: 'Depreciation', isCash: false, isActive: true },
   ];
 }
 
@@ -45,5 +46,6 @@ export function createFreshWorkspace(ownerId = 'local-workspace'): WorkspaceStat
     auditLogs: [],
     fixedAssets: [],
     inventoryItems: [],
+    recurringBills: [],
   };
 }

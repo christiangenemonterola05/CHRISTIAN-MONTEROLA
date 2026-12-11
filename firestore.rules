@@ -70,14 +70,15 @@ service cloud.firestore {
 
     function isValidJournalEntry(data, userId) {
       return data.keys().hasAll(['ownerId', 'entryNumber', 'date', 'period', 'memo', 'reference', 'source', 'status', 'reconciled', 'totalCents', 'lines', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'entryNumber', 'date', 'period', 'memo', 'reference', 'source', 'status', 'reconciled', 'totalCents', 'lines', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'entryNumber', 'date', 'period', 'memo', 'reference', 'receiptNote', 'source', 'status', 'reconciled', 'totalCents', 'lines', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.entryNumber is string && data.entryNumber.size() >= 1 && data.entryNumber.size() <= 24
         && data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && data.period is string && data.period.size() == 7 && data.period.matches('^[0-9]{4}-[0-9]{2}$')
         && data.memo is string && data.memo.size() >= 1 && data.memo.size() <= 240
         && data.reference is string && data.reference.size() <= 64
-        && data.source in ['manual', 'quick_expense', 'quick_income', 'payable_payment', 'asset_purchase', 'inventory_adjust', 'reconciliation', 'closing', 'reversal']
+        && (!('receiptNote' in data) || (data.receiptNote is string && data.receiptNote.size() <= 300))
+        && data.source in ['manual', 'quick_expense', 'quick_income', 'payable_payment', 'asset_purchase', 'depreciation', 'inventory_adjust', 'reconciliation', 'closing', 'reversal']
         && data.status in ['draft', 'posted', 'voided']
         && data.reconciled is bool
         && data.totalCents is int && data.totalCents > 0
@@ -183,6 +184,22 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRecurringBill(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'dueDay', 'amountCents', 'targetAccountId', 'paymentAccountId', 'notes', 'isActive', 'lastLoggedPeriod', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'dueDay', 'amountCents', 'targetAccountId', 'paymentAccountId', 'notes', 'isActive', 'lastLoggedPeriod', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.dueDay is int && data.dueDay >= 1 && data.dueDay <= 31
+        && data.amountCents is int && data.amountCents > 0
+        && data.targetAccountId is string && isValidId(data.targetAccountId)
+        && data.paymentAccountId is string && isValidId(data.paymentAccountId)
+        && data.notes is string && data.notes.size() <= 200
+        && data.isActive is bool
+        && data.lastLoggedPeriod is string && (data.lastLoggedPeriod == '' || (data.lastLoggedPeriod.size() == 7 && data.lastLoggedPeriod.matches('^[0-9]{4}-[0-9]{2}$')))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // 4. User Workspace & Subcollection Rules
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -240,7 +257,8 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            (existing().status == 'draft' && incoming().status == 'draft' && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'period', 'memo', 'reference', 'totalCents', 'lines', 'updatedAt'])) ||
+            (existing().status == 'draft' && incoming().status == 'draft' && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'period', 'memo', 'reference', 'receiptNote', 'totalCents', 'lines', 'updatedAt'])) ||
+            (existing().status == 'posted' && incoming().status == 'posted' && existing().source != 'closing' && existing().source != 'reversal' && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'period', 'memo', 'reference', 'receiptNote', 'totalCents', 'lines', 'updatedAt'])) ||
             (existing().status == 'draft' && incoming().status == 'posted' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
             (existing().status == 'posted' && incoming().status == 'voided' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
             (existing().status == 'posted' && incoming().status == 'posted' && incoming().diff(existing()).affectedKeys().hasOnly(['reconciled', 'updatedAt']))
@@ -347,6 +365,25 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'unit', 'quantity', 'reorderLevel', 'unitCostCents', 'lastCountedDate', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(itemId) && isVerifiedOwner(userId);
+      }
+
+      match /recurringBills/{billId} {
+        allow get: if isValidId(userId) && isValidId(billId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(billId)
+          && isVerifiedOwner(userId)
+          && isValidRecurringBill(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && workspaceExists(userId);
+        allow update: if isValidId(userId) && isValidId(billId)
+          && isVerifiedOwner(userId)
+          && isValidRecurringBill(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'dueDay', 'amountCents', 'targetAccountId', 'paymentAccountId', 'notes', 'isActive', 'lastLoggedPeriod', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(billId) && isVerifiedOwner(userId);
       }
     }
   }

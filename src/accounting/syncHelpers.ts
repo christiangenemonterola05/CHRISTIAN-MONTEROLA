@@ -1,5 +1,5 @@
 import { createCleanAccounts } from './seedData';
-import type { Account, WorkspaceState } from './types';
+import type { Account, CurrencyCode, WorkspaceState } from './types';
 
 export interface LocalSyncSummary {
   entryCount: number;
@@ -8,6 +8,7 @@ export interface LocalSyncSummary {
   closedPeriodCount: number;
   fixedAssetCount: number;
   inventoryCount: number;
+  recurringBillCount: number;
   customAccountCount: number;
   totalCount: number;
 }
@@ -38,6 +39,7 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
   const closedPeriodCount = local.closedPeriods.length;
   const fixedAssetCount = local.fixedAssets.length;
   const inventoryCount = local.inventoryItems.length;
+  const recurringBillCount = (local.recurringBills ?? []).length;
 
   const totalCount =
     entryCount +
@@ -46,6 +48,7 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
     closedPeriodCount +
     fixedAssetCount +
     inventoryCount +
+    recurringBillCount +
     customAccountCount;
 
   return {
@@ -55,13 +58,14 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
     closedPeriodCount,
     fixedAssetCount,
     inventoryCount,
+    recurringBillCount,
     customAccountCount,
     totalCount,
   };
 }
 
 /**
- * Finds core accounts (like 1300 Inventory, 1500 Fixed Assets, 2200 Loans, 5070 Cost of Items Sold)
+ * Finds core accounts (like 1300 Inventory, 1500 Fixed Assets, 2200 Loans, 5070 Cost of Items Sold, 5080 Asset Depreciation)
  * missing from an existing cloud user's Chart of Accounts.
  */
 export function findMissingCoreAccounts(existingAccounts: Account[], ownerId: string): Account[] {
@@ -75,4 +79,124 @@ export function findMissingCoreAccounts(existingAccounts: Account[], ownerId: st
 export function toSafeFirestoreId(rawId: string, fallbackPrefix: string): string {
   const cleaned = rawId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
   return cleaned.length > 0 ? cleaned : `${fallbackPrefix}-${Date.now().toString(36)}`;
+}
+
+export interface WorkspaceBackupPayload {
+  app: 'GitBooks';
+  version: number;
+  exportedAt: string;
+  workspace: WorkspaceState;
+}
+
+export function buildWorkspaceBackupPayload(workspace: WorkspaceState): WorkspaceBackupPayload {
+  return {
+    app: 'GitBooks',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    workspace: {
+      baseCurrency: workspace.baseCurrency,
+      accounts: workspace.accounts,
+      journalEntries: workspace.journalEntries,
+      budgets: workspace.budgets,
+      reconciliationItems: workspace.reconciliationItems,
+      closedPeriods: workspace.closedPeriods,
+      auditLogs: workspace.auditLogs,
+      fixedAssets: workspace.fixedAssets,
+      inventoryItems: workspace.inventoryItems,
+      recurringBills: workspace.recurringBills ?? [],
+    },
+  };
+}
+
+const VALID_CURRENCIES: CurrencyCode[] = ['PHP', 'USD', 'EUR', 'GBP', 'CAD', 'AUD'];
+
+export function parseWorkspaceBackupJson(
+  rawText: string,
+  ownerId = 'local-workspace',
+): { ok: true; workspace: WorkspaceState } | { ok: false; error: string } {
+  try {
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    const candidate =
+      parsed && typeof parsed === 'object' && parsed.workspace && typeof parsed.workspace === 'object'
+        ? (parsed.workspace as Record<string, unknown>)
+        : parsed;
+
+    if (
+      !candidate ||
+      typeof candidate !== 'object' ||
+      !Array.isArray(candidate.accounts) ||
+      !Array.isArray(candidate.journalEntries)
+    ) {
+      return {
+        ok: false,
+        error: 'This file does not look like a valid GitBooks backup (.json).',
+      };
+    }
+
+    const baseCurrency = VALID_CURRENCIES.includes(candidate.baseCurrency as CurrencyCode)
+      ? (candidate.baseCurrency as CurrencyCode)
+      : 'PHP';
+
+    const existingAccounts = (candidate.accounts as Account[]).map((a) => ({
+      ...a,
+      ownerId,
+    }));
+    const existingCodes = new Set(existingAccounts.map((a) => a.code));
+    const missingDefaults = createCleanAccounts(ownerId).filter((a) => !existingCodes.has(a.code));
+    const accounts = [...existingAccounts, ...missingDefaults].sort((a, b) =>
+      a.code.localeCompare(b.code),
+    );
+
+    const workspace: WorkspaceState = {
+      baseCurrency,
+      accounts,
+      journalEntries: (candidate.journalEntries as WorkspaceState['journalEntries']).map((e) => ({
+        ...e,
+        ownerId,
+      })),
+      budgets: Array.isArray(candidate.budgets)
+        ? (candidate.budgets as WorkspaceState['budgets']).map((b) => ({ ...b, ownerId }))
+        : [],
+      reconciliationItems: Array.isArray(candidate.reconciliationItems)
+        ? (candidate.reconciliationItems as WorkspaceState['reconciliationItems']).map((r) => ({
+            ...r,
+            ownerId,
+          }))
+        : [],
+      closedPeriods: Array.isArray(candidate.closedPeriods)
+        ? (candidate.closedPeriods as WorkspaceState['closedPeriods']).map((c) => ({
+            ...c,
+            ownerId,
+          }))
+        : [],
+      auditLogs: Array.isArray(candidate.auditLogs)
+        ? (candidate.auditLogs as WorkspaceState['auditLogs']).map((l) => ({ ...l, ownerId }))
+        : [],
+      fixedAssets: Array.isArray(candidate.fixedAssets)
+        ? (candidate.fixedAssets as WorkspaceState['fixedAssets']).map((f) => ({
+            ...f,
+            ownerId,
+          }))
+        : [],
+      inventoryItems: Array.isArray(candidate.inventoryItems)
+        ? (candidate.inventoryItems as WorkspaceState['inventoryItems']).map((i) => ({
+            ...i,
+            ownerId,
+          }))
+        : [],
+      recurringBills: Array.isArray(candidate.recurringBills)
+        ? (candidate.recurringBills as NonNullable<WorkspaceState['recurringBills']>).map((rb) => ({
+            ...rb,
+            ownerId,
+          }))
+        : [],
+    };
+
+    return { ok: true, workspace };
+  } catch {
+    return {
+      ok: false,
+      error: 'Could not read that file. Please choose a valid GitBooks JSON backup.',
+    };
+  }
 }

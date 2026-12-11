@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckSquare,
   Cloud,
   CloudOff,
+  Download,
   FileSpreadsheet,
   LayoutDashboard,
   ListTree,
@@ -29,7 +30,8 @@ import {
   formatPeriodLabel,
   getCurrentPeriod,
 } from './accounting/engine';
-import type { CurrencyCode } from './accounting/types';
+import { buildWorkspaceBackupPayload } from './accounting/syncHelpers';
+import type { CurrencyCode, JournalEntry } from './accounting/types';
 import { AssetsInventoryView } from './components/AssetsInventoryView';
 import { BudgetsView } from './components/BudgetsView';
 import { ChartOfAccountsView } from './components/ChartOfAccountsView';
@@ -39,6 +41,7 @@ import { OverviewView, type WorkspaceTab } from './components/OverviewView';
 import { ReconciliationView } from './components/ReconciliationView';
 import { StatementsView } from './components/StatementsView';
 import { useLedgerStore } from './state/useLedgerStore';
+import { downloadJsonReport } from './utils/exportReports';
 
 const CURRENCY_OPTIONS: { code: CurrencyCode; label: string }[] = [
   { code: 'PHP', label: 'PHP (₱)' },
@@ -71,6 +74,7 @@ export default function App() {
     workspace,
     isPeriodClosed,
     createJournalEntry,
+    updateJournalEntry,
     postDraftEntry,
     voidAndReverseEntry,
     addAccount,
@@ -78,6 +82,10 @@ export default function App() {
     toggleAccountActive,
     upsertBudget,
     deleteBudget,
+    copyBudgetsFromPreviousPeriod,
+    addRecurringBill,
+    recordRecurringBill,
+    deleteRecurringBill,
     runAutoReconcileAction,
     createAdjustmentForBankItem,
     importBankCsvLines,
@@ -87,6 +95,7 @@ export default function App() {
     addFixedAsset,
     updateFixedAsset,
     sellOrDisposeFixedAsset,
+    postMonthlyDepreciation,
     deleteFixedAsset,
     addInventoryItem,
     updateInventoryCount,
@@ -94,6 +103,7 @@ export default function App() {
     deleteInventoryItem,
     syncInventoryToLedger,
     syncLocalDataToCloud,
+    restoreWorkspaceBackup,
     loginWithGoogle,
     logout,
     clearAllData,
@@ -104,8 +114,35 @@ export default function App() {
   const [ledgerAccountFilter, setLedgerAccountFilter] = useState<string | null>(null);
   const [cashOutflowOnly, setCashOutflowOnly] = useState(false);
   const [newEntryOpen, setNewEntryOpen] = useState(false);
+  const [editingEntry, setEditingEntry] = useState<JournalEntry | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [backupFeedback, setBackupFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleDownloadBackup = () => {
+    const payload = buildWorkspaceBackupPayload(workspace);
+    const today = new Date().toISOString().slice(0, 10);
+    downloadJsonReport(`GitBooks_Backup_${today}.json`, payload);
+    setBackupFeedback({ ok: true, text: `Downloaded backup (${today}).` });
+  };
+
+  const handleRestoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const res = await restoreWorkspaceBackup(text);
+      if (!res.ok) {
+        setBackupFeedback({ ok: false, text: res.error ?? 'Could not restore backup file.' });
+      } else {
+        setBackupFeedback({ ok: true, text: res.message ?? 'Workspace restored from backup.' });
+      }
+    } catch {
+      setBackupFeedback({ ok: false, text: 'Could not read the selected backup file.' });
+    }
+  };
 
   const availablePeriods = useMemo(() => {
     const set = new Set<string>(buildRollingPeriods());
@@ -262,6 +299,26 @@ export default function App() {
             </div>
           )}
 
+          <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-[#1E2736]">
+            <button
+              type="button"
+              onClick={handleDownloadBackup}
+              className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#242E3F] rounded transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3 h-3" />
+              Backup
+            </button>
+            <button
+              type="button"
+              disabled={clearingData}
+              onClick={() => restoreInputRef.current?.click()}
+              className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#242E3F] rounded transition-colors whitespace-nowrap disabled:opacity-50"
+            >
+              <Upload className="w-3 h-3" />
+              Restore
+            </button>
+          </div>
+
           {!confirmClear ? (
             <button
               type="button"
@@ -388,6 +445,25 @@ export default function App() {
                   </button>
                 </>
               )}
+              <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-[#1E2736]">
+                <button
+                  type="button"
+                  onClick={handleDownloadBackup}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-[#E6EDF3] bg-[#18202C] border border-[#242E3F] rounded whitespace-nowrap"
+                >
+                  <Download className="w-3 h-3" />
+                  Backup
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingData}
+                  onClick={() => restoreInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-[#E6EDF3] bg-[#18202C] border border-[#242E3F] rounded whitespace-nowrap disabled:opacity-50"
+                >
+                  <Upload className="w-3 h-3" />
+                  Restore
+                </button>
+              </div>
               {!confirmClear ? (
                 <button
                   type="button"
@@ -520,6 +596,35 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto space-y-4">
+          <input
+            ref={restoreInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleRestoreFile}
+            className="hidden"
+            aria-label="Restore backup JSON file"
+          />
+
+          {backupFeedback && (
+            <div
+              role={backupFeedback.ok ? 'status' : 'alert'}
+              className={`px-4 py-2.5 text-xs rounded-lg border flex items-center justify-between gap-2 ${
+                backupFeedback.ok
+                  ? 'text-emerald-200 bg-emerald-950/40 border-emerald-800/60'
+                  : 'text-red-200 bg-red-950/50 border-red-800/70'
+              }`}
+            >
+              <span>{backupFeedback.text}</span>
+              <button
+                type="button"
+                onClick={() => setBackupFeedback(null)}
+                className="text-xs text-[#8B949E] hover:text-[#E6EDF3]"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {(authError || cloudError) && (
             <div
               role="alert"
@@ -604,11 +709,19 @@ export default function App() {
               accounts={workspace.accounts}
               currency={workspace.baseCurrency}
               activePeriod={activePeriod}
+              isPeriodClosed={isPeriodClosed}
               initialAccountFilter={ledgerAccountFilter}
               onClearAccountFilter={() => setLedgerAccountFilter(null)}
               onPostDraft={postDraftEntry}
               onVoidAndReverse={voidAndReverseEntry}
-              onOpenNewEntry={() => setNewEntryOpen(true)}
+              onEditEntry={(entry) => {
+                setEditingEntry(entry);
+                setNewEntryOpen(true);
+              }}
+              onOpenNewEntry={() => {
+                setEditingEntry(null);
+                setNewEntryOpen(true);
+              }}
               onRecordExport={recordReportExport}
             />
           )}
@@ -635,6 +748,7 @@ export default function App() {
               onAddFixedAsset={addFixedAsset}
               onUpdateFixedAsset={updateFixedAsset}
               onSellOrDisposeFixedAsset={sellOrDisposeFixedAsset}
+              onPostMonthlyDepreciation={postMonthlyDepreciation}
               onDeleteFixedAsset={deleteFixedAsset}
               onAddInventoryItem={addInventoryItem}
               onUpdateInventoryCount={updateInventoryCount}
@@ -650,11 +764,16 @@ export default function App() {
               currency={workspace.baseCurrency}
               accounts={workspace.accounts}
               budgets={budgets}
+              recurringBills={workspace.recurringBills ?? []}
               realTimeCashOutflowCents={realTimeCashOutflowCents}
               cashOutflowOnly={cashOutflowOnly}
               onToggleCashOutflowOnly={setCashOutflowOnly}
               onUpsertBudget={upsertBudget}
               onDeleteBudget={deleteBudget}
+              onCopyFromPreviousMonth={copyBudgetsFromPreviousPeriod}
+              onAddRecurringBill={addRecurringBill}
+              onRecordRecurringBill={recordRecurringBill}
+              onDeleteRecurringBill={deleteRecurringBill}
             />
           )}
 
@@ -689,11 +808,16 @@ export default function App() {
 
       <NewEntryModal
         open={newEntryOpen}
-        onClose={() => setNewEntryOpen(false)}
+        onClose={() => {
+          setNewEntryOpen(false);
+          setEditingEntry(null);
+        }}
         accounts={workspace.accounts}
         currency={workspace.baseCurrency}
         defaultPeriod={activePeriod}
+        editingEntry={editingEntry}
         onSubmit={createJournalEntry}
+        onUpdate={updateJournalEntry}
       />
     </div>
   );

@@ -187,12 +187,11 @@ export function downloadJsonReport(filename: string, payload: unknown): void {
   triggerDownload(filename, json, 'application/json;charset=utf-8;');
 }
 
-export function downloadHtmlStatementReport(
-  filename: string,
+export function buildStatementHtmlDocument(
   title: string,
   subtitle: string,
   sections: HtmlReportSection[],
-): void {
+): string {
   const escapeHtml = (val: string | number) =>
     String(val)
       .replace(/&/g, '&amp;')
@@ -238,11 +237,17 @@ export function downloadHtmlStatementReport(
     )
     .join('');
 
-  const html = `<!doctype html>
+  return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <title>${escapeHtml(title)}</title>
+  <style>
+    @media print {
+      body { margin: 20px auto; }
+      section { break-inside: avoid; }
+    }
+  </style>
 </head>
 <body style="font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:40px auto;padding:0 24px;color:#0f172a;">
   <header style="margin-bottom:28px;border-bottom:2px solid #0f172a;padding-bottom:12px;">
@@ -253,6 +258,59 @@ export function downloadHtmlStatementReport(
   ${sectionMarkup}
 </body>
 </html>`;
+}
 
+export function downloadHtmlStatementReport(
+  filename: string,
+  title: string,
+  subtitle: string,
+  sections: HtmlReportSection[],
+): void {
+  const html = buildStatementHtmlDocument(title, subtitle, sections);
   triggerDownload(filename, html, 'text/html;charset=utf-8;');
+}
+
+export function printHtmlStatementReport(
+  title: string,
+  subtitle: string,
+  sections: HtmlReportSection[],
+): void {
+  const html = buildStatementHtmlDocument(title, subtitle, sections);
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+
+  const cleanup = () => {
+    setTimeout(() => {
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
+      }
+    }, 1500);
+  };
+
+  iframe.onload = () => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch {
+      // Ignore print errors in headless environments
+    } finally {
+      cleanup();
+    }
+  };
+
+  document.body.appendChild(iframe);
+  const doc = iframe.contentDocument ?? iframe.contentWindow?.document;
+  if (doc) {
+    doc.open();
+    doc.write(html);
+    doc.close();
+  } else {
+    iframe.srcdoc = html;
+  }
 }

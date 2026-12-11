@@ -15,12 +15,22 @@ interface NewEntryModalProps {
   accounts: Account[];
   currency: CurrencyCode;
   defaultPeriod: string;
+  editingEntry?: JournalEntry | null;
   onSubmit: (input: {
     date: string;
     memo: string;
     reference: string;
+    receiptNote?: string;
     source: JournalEntry['source'];
     status: JournalStatus;
+    lines: JournalLine[];
+  }) => Promise<StoreActionResult>;
+  onUpdate?: (input: {
+    entryId: string;
+    date: string;
+    memo: string;
+    reference: string;
+    receiptNote?: string;
     lines: JournalLine[];
   }) => Promise<StoreActionResult>;
 }
@@ -39,7 +49,9 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   accounts,
   currency,
   defaultPeriod,
+  editingEntry,
   onSubmit,
+  onUpdate,
 }) => {
   const activeAccounts = useMemo(() => accounts.filter((a) => a.isActive), [accounts]);
   const expenseAccounts = useMemo(
@@ -63,16 +75,13 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
     [activeAccounts],
   );
 
+  const isEditing = Boolean(editingEntry);
+
   const [mode, setMode] = useState<'quick_expense' | 'quick_income' | 'payable_payment' | 'double_entry'>('quick_expense');
   const [date, setDate] = useState(() => getDefaultDateForPeriod(defaultPeriod));
-
-  useEffect(() => {
-    if (open) {
-      setDate(getDefaultDateForPeriod(defaultPeriod));
-    }
-  }, [open, defaultPeriod]);
   const [memo, setMemo] = useState('');
   const [reference, setReference] = useState('');
+  const [receiptNote, setReceiptNote] = useState('');
   const [amountInput, setAmountInput] = useState('');
   const [categoryAccountId, setCategoryAccountId] = useState(expenseAccounts[0]?.id ?? '');
   const [paymentAccountId, setPaymentAccountId] = useState(fundingAccounts[0]?.id ?? '');
@@ -96,6 +105,107 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setErrorMsg(null);
+    if (editingEntry) {
+      setDate(editingEntry.date);
+      setMemo(editingEntry.memo);
+      setReference(editingEntry.reference);
+      setReceiptNote(editingEntry.receiptNote ?? '');
+
+      const twoLines = editingEntry.lines.length === 2;
+      const drLine = editingEntry.lines.find((l) => l.debitCents > 0);
+      const crLine = editingEntry.lines.find((l) => l.creditCents > 0);
+      const activeIds = new Set(activeAccounts.map((a) => a.id));
+
+      if (
+        twoLines &&
+        drLine &&
+        crLine &&
+        editingEntry.source === 'quick_expense' &&
+        expenseAccounts.some((a) => a.id === drLine.accountId) &&
+        fundingAccounts.some((a) => a.id === crLine.accountId)
+      ) {
+        setMode('quick_expense');
+        setAmountInput((drLine.debitCents / 100).toFixed(2));
+        setCategoryAccountId(drLine.accountId);
+        setPaymentAccountId(crLine.accountId);
+      } else if (
+        twoLines &&
+        drLine &&
+        crLine &&
+        editingEntry.source === 'quick_income' &&
+        revenueAccounts.some((a) => a.id === crLine.accountId) &&
+        cashAccounts.some((a) => a.id === drLine.accountId)
+      ) {
+        setMode('quick_income');
+        setAmountInput((crLine.creditCents / 100).toFixed(2));
+        setCategoryAccountId(crLine.accountId);
+        setPaymentAccountId(drLine.accountId);
+      } else if (
+        twoLines &&
+        drLine &&
+        crLine &&
+        editingEntry.source === 'payable_payment' &&
+        payableAccounts.some((a) => a.id === drLine.accountId) &&
+        cashAccounts.some((a) => a.id === crLine.accountId)
+      ) {
+        setMode('payable_payment');
+        setAmountInput((drLine.debitCents / 100).toFixed(2));
+        setCategoryAccountId(drLine.accountId);
+        setPaymentAccountId(crLine.accountId);
+      } else {
+        setMode('double_entry');
+        setLines(
+          editingEntry.lines.map((l, idx) => ({
+            key: `edit-${idx}-${Date.now()}`,
+            accountId: activeIds.has(l.accountId) ? l.accountId : (activeAccounts[0]?.id ?? l.accountId),
+            debitInput: l.debitCents > 0 ? (l.debitCents / 100).toFixed(2) : '',
+            creditInput: l.creditCents > 0 ? (l.creditCents / 100).toFixed(2) : '',
+            memo: l.memo ?? '',
+          })),
+        );
+      }
+      return;
+    }
+
+    setMode('quick_expense');
+    setDate(getDefaultDateForPeriod(defaultPeriod));
+    setMemo('');
+    setReference('');
+    setReceiptNote('');
+    setAmountInput('');
+    setCategoryAccountId(expenseAccounts[0]?.id ?? '');
+    setPaymentAccountId(fundingAccounts[0]?.id ?? '');
+    setLines([
+      {
+        key: 'l1',
+        accountId: expenseAccounts[0]?.id ?? activeAccounts[0]?.id ?? '',
+        debitInput: '',
+        creditInput: '',
+        memo: '',
+      },
+      {
+        key: 'l2',
+        accountId: cashAccounts[0]?.id ?? activeAccounts[1]?.id ?? '',
+        debitInput: '',
+        creditInput: '',
+        memo: '',
+      },
+    ]);
+  }, [
+    open,
+    editingEntry,
+    defaultPeriod,
+    activeAccounts,
+    expenseAccounts,
+    revenueAccounts,
+    fundingAccounts,
+    payableAccounts,
+    cashAccounts,
+  ]);
 
   if (!open) return null;
 
@@ -236,14 +346,25 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
     }
 
     setSubmitting(true);
-    const result = await onSubmit({
-      date,
-      memo: memo.trim(),
-      reference: reference.trim(),
-      source: mode === 'double_entry' ? 'manual' : mode,
-      status,
-      lines: builtLines,
-    });
+    const result =
+      editingEntry && onUpdate
+        ? await onUpdate({
+            entryId: editingEntry.id,
+            date,
+            memo: memo.trim(),
+            reference: reference.trim(),
+            receiptNote: receiptNote.trim(),
+            lines: builtLines,
+          })
+        : await onSubmit({
+            date,
+            memo: memo.trim(),
+            reference: reference.trim(),
+            receiptNote: receiptNote.trim(),
+            source: mode === 'double_entry' ? 'manual' : mode,
+            status,
+            lines: builtLines,
+          });
     setSubmitting(false);
 
     if (!result.ok) {
@@ -253,6 +374,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
 
     setMemo('');
     setReference('');
+    setReceiptNote('');
     setAmountInput('');
     onClose();
   };
@@ -268,7 +390,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
         <div className="flex items-center justify-between px-5 py-4 border-b border-[#1E2736]">
           <div>
             <h2 id="new-entry-modal-title" className="text-base font-semibold text-[#E6EDF3] font-display">
-              Add Entry
+              {isEditing ? `Edit Entry (${editingEntry?.entryNumber})` : 'Add Entry'}
             </h2>
             <p className="text-xs text-[#8B949E] mt-0.5">
               Every entry keeps your debits and credits balanced automatically
@@ -560,18 +682,34 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
             </div>
           )}
 
-          <div>
-            <label htmlFor="entry-ref" className="block text-xs font-medium text-[#8B949E] mb-1">
-              Receipt / Reference # (Optional)
-            </label>
-            <input
-              id="entry-ref"
-              type="text"
-              value={reference}
-              onChange={(e) => setReference(e.target.value)}
-              placeholder="e.g. OR-1042"
-              className="w-full px-3 py-2 text-sm font-mono bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] placeholder:text-[#485263] focus:outline-none focus:border-emerald-500"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="entry-ref" className="block text-xs font-medium text-[#8B949E] mb-1">
+                Receipt / Reference # (Optional)
+              </label>
+              <input
+                id="entry-ref"
+                type="text"
+                value={reference}
+                onChange={(e) => setReference(e.target.value)}
+                placeholder="e.g. OR-1042"
+                className="w-full px-3 py-2 text-sm font-mono bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] placeholder:text-[#485263] focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="entry-receipt-note" className="block text-xs font-medium text-[#8B949E] mb-1">
+                Receipt Link or Note (Optional)
+              </label>
+              <input
+                id="entry-receipt-note"
+                type="text"
+                maxLength={300}
+                value={receiptNote}
+                onChange={(e) => setReceiptNote(e.target.value)}
+                placeholder="e.g. https://drive.google.com/... or Folder 2"
+                className="w-full px-3 py-2 text-sm bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] placeholder:text-[#485263] focus:outline-none focus:border-emerald-500"
+              />
+            </div>
           </div>
 
           {errorMsg && (
@@ -592,22 +730,35 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
           >
             Cancel
           </button>
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => handleSave('draft')}
-            className="px-4 py-2 text-xs font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#2B374B] rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            Save Draft
-          </button>
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => handleSave('posted')}
-            className="px-4 py-2 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            {submitting ? 'Saving...' : 'Save & Post'}
-          </button>
+          {isEditing ? (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => handleSave(editingEntry?.status ?? 'posted')}
+              className="px-4 py-2 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              {submitting ? 'Saving...' : 'Save Changes'}
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => handleSave('draft')}
+                className="px-4 py-2 text-xs font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#2B374B] rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                Save Draft
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => handleSave('posted')}
+                className="px-4 py-2 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                {submitting ? 'Saving...' : 'Save & Post'}
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

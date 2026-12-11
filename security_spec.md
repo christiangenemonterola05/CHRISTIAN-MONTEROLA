@@ -1,7 +1,7 @@
 # Security Specification & Red-Team Threat Model
 
 ## 1. Data Invariants
-1. **Strict Tenant Isolation**: Every document in `/users/{userId}` and its subcollections (`accounts`, `journalEntries`, `budgets`, `reconciliationItems`, `closedPeriods`, `auditLogs`, `fixedAssets`, `inventoryItems`) is strictly owned by `userId`. No user can read, list, create, update, or delete another user's financial data or PII.
+1. **Strict Tenant Isolation**: Every document in `/users/{userId}` and its subcollections (`accounts`, `journalEntries`, `budgets`, `reconciliationItems`, `closedPeriods`, `auditLogs`, `fixedAssets`, `inventoryItems`, `recurringBills`) is strictly owned by `userId`. No user can read, list, create, update, or delete another user's financial data or PII.
 2. **Email Verification Mandate**: All mutations require `request.auth != null && request.auth.token.email_verified == true`.
 3. **Immutable Audit Trail**: `auditLogs` documents are append-only (`allow create`, `allow read`), and strictly forbid `update` or `delete` even by the document owner.
 4. **Closed Period Integrity**: `closedPeriods` records cannot be updated once created; only the verified owner can delete them during a full workspace reset.

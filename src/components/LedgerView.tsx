@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Download, Plus, RotateCcw, Check } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, ExternalLink, Pencil, Plus, RotateCcw, Check } from 'lucide-react';
 import { formatMoney } from '../accounting/engine';
 import type { Account, CurrencyCode, JournalEntry, JournalStatus } from '../accounting/types';
 import type { StoreActionResult } from '../state/useLedgerStore';
@@ -10,10 +10,12 @@ interface LedgerViewProps {
   accounts: Account[];
   currency: CurrencyCode;
   activePeriod: string;
+  isPeriodClosed: (period: string) => boolean;
   initialAccountFilter?: string | null;
   onClearAccountFilter: () => void;
   onPostDraft: (entryId: string) => Promise<StoreActionResult>;
   onVoidAndReverse: (entryId: string) => Promise<StoreActionResult>;
+  onEditEntry: (entry: JournalEntry) => void;
   onOpenNewEntry: () => void;
   onRecordExport: (reportName: string, format: string, period: string) => Promise<void>;
 }
@@ -23,10 +25,12 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
   accounts,
   currency,
   activePeriod,
+  isPeriodClosed,
   initialAccountFilter,
   onClearAccountFilter,
   onPostDraft,
   onVoidAndReverse,
+  onEditEntry,
   onOpenNewEntry,
   onRecordExport,
 }) => {
@@ -49,7 +53,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
         return false;
       }
       if (q) {
-        const hay = `${e.entryNumber} ${e.memo} ${e.reference} ${e.lines
+        const hay = `${e.entryNumber} ${e.memo} ${e.reference} ${e.receiptNote ?? ''} ${e.lines
           .map((l) => {
             const liveAcc = accountMap.get(l.accountId);
             return `${liveAcc?.code ?? l.accountCode} ${liveAcc?.name ?? l.accountName}`;
@@ -69,6 +73,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       'Status',
       'Reconciled',
       'Memo',
+      'Receipt Note',
       'Account Code',
       'Account Name',
       'Debit',
@@ -85,6 +90,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
           entry.status,
           entry.reconciled ? 'Yes' : 'No',
           entry.memo,
+          entry.receiptNote ?? '',
           liveAcc?.code ?? line.accountCode,
           liveAcc?.name ?? line.accountName,
           (line.debitCents / 100).toFixed(2),
@@ -236,8 +242,27 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                         </td>
                         <td className="py-3 pr-4">
                           <div className="text-[#E6EDF3] font-medium">{entry.memo}</div>
-                          <div className="text-[11px] font-mono text-[#6E7681]">
-                            Ref: {entry.reference || '—'} · {entry.source.replace('_', ' ')}
+                          <div className="text-[11px] font-mono text-[#6E7681] flex flex-wrap items-center gap-x-2">
+                            <span>
+                              Ref: {entry.reference || '—'} · {entry.source.replace('_', ' ')}
+                            </span>
+                            {entry.receiptNote && entry.receiptNote.trim() && (
+                              /^https?:\/\//i.test(entry.receiptNote.trim()) ? (
+                                <a
+                                  href={entry.receiptNote.trim()}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 hover:underline font-sans"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  Receipt Link
+                                </a>
+                              ) : (
+                                <span className="text-[#8B949E] font-sans">
+                                  Note: {entry.receiptNote.trim()}
+                                </span>
+                              )
+                            )}
                           </div>
                         </td>
                         <td className="py-3 pr-4 text-[#8B949E] font-mono">
@@ -268,26 +293,44 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                           {formatMoney(entry.totalCents, currency)}
                         </td>
                         <td className="py-3 pr-4 text-right whitespace-nowrap">
-                          {entry.status === 'draft' && (
-                            <button
-                              type="button"
-                              onClick={() => handlePost(entry.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-emerald-300 bg-emerald-950/50 border border-emerald-800/60 hover:bg-emerald-900/50 rounded"
-                            >
-                              <Check className="w-3 h-3" />
-                              Post
-                            </button>
-                          )}
-                          {entry.status === 'posted' && entry.source !== 'closing' && entry.source !== 'reversal' && (
-                            <button
-                              type="button"
-                              onClick={() => handleVoid(entry.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#8B949E] hover:text-red-300 border border-[#242E3F] hover:border-red-800/60 rounded transition-colors"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              Void &amp; Undo
-                            </button>
-                          )}
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {entry.status !== 'voided' &&
+                              entry.source !== 'closing' &&
+                              entry.source !== 'reversal' &&
+                              !isPeriodClosed(entry.period) && (
+                                <button
+                                  type="button"
+                                  onClick={() => onEditEntry(entry)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#242E3F] rounded transition-colors"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  Edit
+                                </button>
+                              )}
+                            {entry.status === 'draft' && !isPeriodClosed(entry.period) && (
+                              <button
+                                type="button"
+                                onClick={() => handlePost(entry.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-emerald-300 bg-emerald-950/50 border border-emerald-800/60 hover:bg-emerald-900/50 rounded"
+                              >
+                                <Check className="w-3 h-3" />
+                                Post
+                              </button>
+                            )}
+                            {entry.status === 'posted' &&
+                              entry.source !== 'closing' &&
+                              entry.source !== 'reversal' &&
+                              !isPeriodClosed(entry.period) && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleVoid(entry.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#8B949E] hover:text-red-300 border border-[#242E3F] hover:border-red-800/60 rounded transition-colors"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  Void &amp; Undo
+                                </button>
+                              )}
+                          </div>
                         </td>
                       </tr>
 
