@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import {
   formatMoney,
+  getDefaultDateForPeriod,
   parseMoneyToCents,
   validateJournalEntryLines,
 } from '../accounting/engine';
@@ -63,7 +64,13 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   );
 
   const [mode, setMode] = useState<'quick_expense' | 'quick_income' | 'payable_payment' | 'double_entry'>('quick_expense');
-  const [date, setDate] = useState(`${defaultPeriod}-09`);
+  const [date, setDate] = useState(() => getDefaultDateForPeriod(defaultPeriod));
+
+  useEffect(() => {
+    if (open) {
+      setDate(getDefaultDateForPeriod(defaultPeriod));
+    }
+  }, [open, defaultPeriod]);
   const [memo, setMemo] = useState('');
   const [reference, setReference] = useState('');
   const [amountInput, setAmountInput] = useState('');

@@ -7,6 +7,7 @@ import {
   buildInventorySaleLines,
   buildInventoryUseLines,
   buildReversalEntry,
+  buildRollingPeriods,
   computeAuditChecksum,
   computeBalanceSheet,
   computeBudgetProgress,
@@ -17,7 +18,10 @@ import {
   computeRealTimeCashOutflowCents,
   computeTrialBalance,
   formatMoney,
+  getCurrentPeriod,
+  getDefaultDateForPeriod,
   runAutoReconciliation,
+  shiftPeriod,
   validateJournalEntryLines,
   verifyAuditChain,
 } from './engine';
@@ -699,4 +703,20 @@ test('selling or disposing fixed assets balances cost, proceeds, gain/loss, and 
     '2026-12',
   );
   assert.equal(cf.investingCents, 2200000);
+});
+
+test('rolling period helpers handle Dec 2026 -> Jan 2027 rollover cleanly', () => {
+  const dec2026 = new Date(2026, 11, 10);
+  assert.equal(getCurrentPeriod(dec2026), '2026-12');
+  assert.deepEqual(buildRollingPeriods(dec2026), ['2026-10', '2026-11', '2026-12', '2027-01']);
+  assert.equal(getDefaultDateForPeriod('2026-12', dec2026), '2026-12-10');
+  assert.equal(getDefaultDateForPeriod('2027-01', dec2026), '2027-01-01');
+
+  const jan2027 = new Date(2027, 0, 15);
+  assert.equal(getCurrentPeriod(jan2027), '2027-01');
+  assert.deepEqual(buildRollingPeriods(jan2027), ['2026-11', '2026-12', '2027-01', '2027-02']);
+  assert.equal(getDefaultDateForPeriod('2027-01', jan2027), '2027-01-15');
+
+  assert.equal(shiftPeriod('2026-12', 1), '2027-01');
+  assert.equal(shiftPeriod('2027-01', -1), '2026-12');
 });

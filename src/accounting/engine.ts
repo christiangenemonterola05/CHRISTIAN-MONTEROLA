@@ -626,6 +626,41 @@ export function formatPeriodLabel(period: string): string {
   return `${MONTH_NAMES[monthIdx] ?? m} ${y}`;
 }
 
+export function getCurrentPeriod(now: Date = new Date()): string {
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+export function shiftPeriod(period: string, deltaMonths: number): string {
+  const [yStr, mStr] = period.split('-');
+  const y = Number.parseInt(yStr, 10);
+  const m = Number.parseInt(mStr, 10);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || m < 1 || m > 12) {
+    return period;
+  }
+  const d = new Date(y, m - 1 + deltaMonths, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function buildRollingPeriods(now: Date = new Date()): string[] {
+  const current = getCurrentPeriod(now);
+  return [
+    shiftPeriod(current, -2),
+    shiftPeriod(current, -1),
+    current,
+    shiftPeriod(current, 1),
+  ];
+}
+
+export function getDefaultDateForPeriod(period: string, now: Date = new Date()): string {
+  if (period === getCurrentPeriod(now)) {
+    const day = String(now.getDate()).padStart(2, '0');
+    return `${period}-${day}`;
+  }
+  return `${period}-01`;
+}
+
 export function computeMonthlyTrends(
   accounts: Account[],
   entries: JournalEntry[],

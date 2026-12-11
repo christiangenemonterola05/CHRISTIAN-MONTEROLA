@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildRollingPeriods,
   computeBalanceSheet,
   computeBudgetProgress,
   computeCashFlowStatement,
@@ -26,6 +27,7 @@ import {
   computeRealTimeCashOutflowCents,
   computeTrialBalance,
   formatPeriodLabel,
+  getCurrentPeriod,
 } from './accounting/engine';
 import type { CurrencyCode } from './accounting/types';
 import { AssetsInventoryView } from './components/AssetsInventoryView';
@@ -37,8 +39,6 @@ import { OverviewView, type WorkspaceTab } from './components/OverviewView';
 import { ReconciliationView } from './components/ReconciliationView';
 import { StatementsView } from './components/StatementsView';
 import { useLedgerStore } from './state/useLedgerStore';
-
-const BASE_PERIODS = ['2026-10', '2026-11', '2026-12'];
 
 const CURRENCY_OPTIONS: { code: CurrencyCode; label: string }[] = [
   { code: 'PHP', label: 'PHP (₱)' },
@@ -100,7 +100,7 @@ export default function App() {
   } = useLedgerStore();
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
-  const [activePeriod, setActivePeriod] = useState<string>('2026-12');
+  const [activePeriod, setActivePeriod] = useState<string>(() => getCurrentPeriod());
   const [ledgerAccountFilter, setLedgerAccountFilter] = useState<string | null>(null);
   const [cashOutflowOnly, setCashOutflowOnly] = useState(false);
   const [newEntryOpen, setNewEntryOpen] = useState(false);
@@ -108,7 +108,7 @@ export default function App() {
   const [confirmClear, setConfirmClear] = useState(false);
 
   const availablePeriods = useMemo(() => {
-    const set = new Set<string>(BASE_PERIODS);
+    const set = new Set<string>(buildRollingPeriods());
     for (const e of workspace.journalEntries) set.add(e.period);
     for (const b of workspace.budgets) set.add(b.period);
     for (const r of workspace.reconciliationItems) set.add(r.period);

@@ -15,6 +15,7 @@ import {
   computeFixedAssetSummary,
   computeInventorySummary,
   formatMoney,
+  getDefaultDateForPeriod,
   parseMoneyToCents,
 } from '../accounting/engine';
 import type {
@@ -113,7 +114,7 @@ export const AssetsInventoryView: React.FC<AssetsInventoryViewProps> = ({
   onSyncInventoryToLedger,
 }) => {
   const [subTab, setSubTab] = useState<'inventory' | 'fixed_assets'>('inventory');
-  const todayStr = `${activePeriod}-09`;
+  const todayStr = getDefaultDateForPeriod(activePeriod);
 
   const activeAccounts = useMemo(() => accounts.filter((a) => a.isActive), [accounts]);
   const fundingAccounts = useMemo(
