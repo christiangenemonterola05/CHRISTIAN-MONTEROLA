@@ -23,6 +23,8 @@ import {
   computeReceivableSummary,
   computeTrialBalance,
   extractReceivableActivity,
+  findReceivablePaymentRollback,
+  findUnappliedVoidedPaymentRollbacks,
   formatMoney,
   getCurrentPeriod,
   getDateForPeriodAndDay,
@@ -1074,5 +1076,191 @@ test('extractReceivableActivity tracks loans (cash out), invoices, and payments 
   assert.equal(activity[2].clientLabel, 'Pedro Reyes');
   assert.equal(activity[2].counterAccountLabel, '1010 · Cash on Hand');
 });
+
+test('findReceivablePaymentRollback restores partial and full balances for linked and legacy payment entries', () => {
+  const accounts = createCleanAccounts('test-user');
+  const bankAcc = accounts.find((a) => a.code === '1020')!;
+  const receivableAcc = accounts.find((a) => a.code === '1200')!;
+
+  const receivables: ReceivableItem[] = [
+    {
+      id: 'ar-maria-1',
+      ownerId: 'test-user',
+      clientName: 'Maria Santos',
+      description: 'Cash loan',
+      issueDate: '2026-12-10',
+      dueDate: '',
+      amountCents: 250000,
+      paidCents: 100000,
+      status: 'partial',
+      notes: '',
+    },
+    {
+      id: 'ar-pedro-2',
+      ownerId: 'test-user',
+      clientName: 'Pedro Reyes',
+      description: 'Website invoice',
+      issueDate: '2026-12-11',
+      dueDate: '',
+      amountCents: 150000,
+      paidCents: 150000,
+      status: 'paid',
+      notes: '',
+    },
+  ];
+
+  // 1. Linked ID (je-ar-pay-<receivableId>--<suffix>)
+  const linkedEntry: JournalEntry = {
+    id: 'je-ar-pay-ar-maria-1--m9abc123',
+    ownerId: 'test-user',
+    entryNumber: 'JE-2026-1005',
+    date: '2026-12-14',
+    period: '2026-12',
+    memo: 'Payment from Maria Santos: Cash loan — GCash',
+    reference: 'PAY-MARIA SANTOS',
+    source: 'receivable',
+    status: 'posted',
+    reconciled: false,
+    totalCents: 100000,
+    lines: buildReceivablePaymentLines({
+      clientName: 'Maria Santos',
+      description: 'Cash loan',
+      paymentCents: 100000,
+      depositAcc: bankAcc,
+      receivableAcc,
+    }),
+  };
+
+  const rb1 = findReceivablePaymentRollback({
+    entry: linkedEntry,
+    receivables,
+    accounts,
+  });
+  assert.ok(rb1);
+  assert.equal(rb1.receivableId, 'ar-maria-1');
+  assert.equal(rb1.rollbackCents, 100000);
+  assert.equal(rb1.nextPaidCents, 0);
+  assert.equal(rb1.nextStatus, 'unpaid');
+
+  // 2. Legacy ID without embedded receivableId, matched via memo & credit line
+  const legacyPartialEntry: JournalEntry = {
+    id: 'je-ar-pay-legacy999',
+    ownerId: 'test-user',
+    entryNumber: 'JE-2026-1006',
+    date: '2026-12-14',
+    period: '2026-12',
+    memo: 'Payment from Pedro Reyes: Website invoice — 2nd payment',
+    reference: 'PAY-PEDRO REYES',
+    source: 'receivable',
+    status: 'posted',
+    reconciled: false,
+    totalCents: 50000,
+    lines: buildReceivablePaymentLines({
+      clientName: 'Pedro Reyes',
+      description: 'Website invoice',
+      paymentCents: 50000,
+      depositAcc: bankAcc,
+      receivableAcc,
+    }),
+  };
+
+  const rb2 = findReceivablePaymentRollback({
+    entry: legacyPartialEntry,
+    receivables,
+    accounts,
+  });
+  assert.ok(rb2);
+  assert.equal(rb2.receivableId, 'ar-pedro-2');
+  assert.equal(rb2.rollbackCents, 50000);
+  assert.equal(rb2.nextPaidCents, 100000);
+  assert.equal(rb2.nextStatus, 'partial');
+});
+
+test('findUnappliedVoidedPaymentRollbacks recovers balances from previously voided payments without double-counting', () => {
+  const accounts = createCleanAccounts('test-user');
+  const cashAcc = accounts.find((a) => a.code === '1010')!;
+  const receivableAcc = accounts.find((a) => a.code === '1200')!;
+
+  const receivables: ReceivableItem[] = [
+    {
+      id: 'ar-1',
+      ownerId: 'test-user',
+      clientName: 'Maria Santos',
+      description: 'Cash loan',
+      issueDate: '2026-12-10',
+      dueDate: '',
+      amountCents: 200000,
+      paidCents: 50000,
+      status: 'partial',
+      notes: '',
+    },
+  ];
+
+  const entries: JournalEntry[] = [
+    {
+      id: 'je-ar-1',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1001',
+      date: '2026-12-10',
+      period: '2026-12',
+      memo: 'Receivable: Maria Santos — Cash loan',
+      reference: 'AR-MARIA SANTOS',
+      source: 'receivable',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 200000,
+      lines: buildReceivableCreateLines({
+        clientName: 'Maria Santos',
+        description: 'Cash loan',
+        amountCents: 200000,
+        receivableAcc,
+        creditAcc: cashAcc,
+      }),
+    },
+    {
+      id: 'je-ar-pay-oldvoid',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1002',
+      date: '2026-12-13',
+      period: '2026-12',
+      memo: 'Payment from Maria Santos: Cash loan',
+      reference: 'PAY-MARIA SANTOS',
+      source: 'receivable',
+      status: 'voided',
+      reconciled: false,
+      totalCents: 50000,
+      lines: buildReceivablePaymentLines({
+        clientName: 'Maria Santos',
+        description: 'Cash loan',
+        paymentCents: 50000,
+        depositAcc: cashAcc,
+        receivableAcc,
+      }),
+    },
+  ];
+
+  const rollbacks = findUnappliedVoidedPaymentRollbacks({
+    entries,
+    receivables,
+    accounts,
+  });
+  assert.equal(rollbacks.length, 1);
+  assert.equal(rollbacks[0].receivableId, 'ar-1');
+  assert.equal(rollbacks[0].rollbackCents, 50000);
+  assert.equal(rollbacks[0].nextPaidCents, 0);
+  assert.equal(rollbacks[0].nextStatus, 'unpaid');
+
+  // Once applied, list matches books (diff == 0) so no further rollbacks are suggested
+  const afterRestore: ReceivableItem[] = [
+    { ...receivables[0], paidCents: 0, status: 'unpaid' },
+  ];
+  const emptyAfter = findUnappliedVoidedPaymentRollbacks({
+    entries,
+    receivables: afterRestore,
+    accounts,
+  });
+  assert.equal(emptyAfter.length, 0);
+});
+
 
 

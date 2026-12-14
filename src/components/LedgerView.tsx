@@ -39,7 +39,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
   const [periodScope, setPeriodScope] = useState<'selected' | 'all'>('selected');
   const [accountFilter, setAccountFilter] = useState<string>(initialAccountFilter ?? '');
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const effectiveAccountFilter = initialAccountFilter ?? accountFilter;
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
@@ -104,13 +104,14 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
 
   const handlePost = async (id: string) => {
     const res = await onPostDraft(id);
-    if (!res.ok) setFeedback(res.error ?? 'Failed to post entry.');
+    if (!res.ok) setFeedback({ ok: false, text: res.error ?? 'Failed to post entry.' });
     else setFeedback(null);
   };
 
   const handleVoid = async (id: string) => {
     const res = await onVoidAndReverse(id);
-    if (!res.ok) setFeedback(res.error ?? 'Failed to void entry.');
+    if (!res.ok) setFeedback({ ok: false, text: res.error ?? 'Failed to void entry.' });
+    else if (res.message) setFeedback({ ok: true, text: res.message });
     else setFeedback(null);
   };
 
@@ -188,8 +189,22 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       </div>
 
       {feedback && (
-        <div role="alert" className="px-4 py-2.5 text-xs text-red-300 bg-red-950/40 border border-red-900/60 rounded">
-          {feedback}
+        <div
+          role={feedback.ok ? 'status' : 'alert'}
+          className={`px-4 py-2.5 text-xs rounded border flex items-center justify-between gap-2 ${
+            feedback.ok
+              ? 'text-emerald-300 bg-emerald-950/40 border-emerald-800/60'
+              : 'text-red-300 bg-red-950/40 border-red-900/60'
+          }`}
+        >
+          <span>{feedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-[#8B949E] hover:text-[#E6EDF3]"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 

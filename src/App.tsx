@@ -109,6 +109,7 @@ export default function App() {
     recordReceivablePayment,
     deleteReceivable,
     syncReceivablesToLedger,
+    restoreVoidedReceivablePayments,
     syncLocalDataToCloud,
     restoreWorkspaceBackup,
     loginWithGoogle,
@@ -777,6 +778,7 @@ export default function App() {
               onRecordPayment={recordReceivablePayment}
               onDeleteReceivable={deleteReceivable}
               onSyncReceivablesToLedger={syncReceivablesToLedger}
+              onRestoreVoidedPayments={restoreVoidedReceivablePayments}
             />
           )}
 

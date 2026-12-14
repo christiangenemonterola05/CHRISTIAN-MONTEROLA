@@ -26,6 +26,8 @@ import {
   buildReceivablePaymentLines,
   computeAuditChecksum,
   computeMonthlyDepreciationBatch,
+  findReceivablePaymentRollback,
+  findUnappliedVoidedPaymentRollbacks,
   formatMoney,
   getDateForPeriodAndDay,
   getNormalBalanceForType,
@@ -1044,12 +1046,22 @@ export function useLedgerStore() {
         return { ok: false, error: `${target.period} is closed and cannot be changed.` };
       }
 
+      const arRollback = findReceivablePaymentRollback({
+        entry: target,
+        receivables: current.receivables ?? [],
+        accounts: current.accounts,
+      });
+
+      const auditSummary = arRollback
+        ? `Voided ${target.entryNumber} (${formatMoney(target.totalCents, current.baseCurrency)}) and restored ${formatMoney(arRollback.rollbackCents, current.baseCurrency)} balance to "${arRollback.clientName}".`
+        : `Voided ${target.entryNumber} (${formatMoney(target.totalCents, current.baseCurrency)}): ${target.memo}.`;
+
       const auditLog = makeNextAuditLog(
         current.auditLogs,
         'VOID_ENTRY',
         'JournalEntry',
         entryId,
-        `Voided ${target.entryNumber} (${formatMoney(target.totalCents, current.baseCurrency)}): ${target.memo}.`,
+        auditSummary,
       );
 
       if (user) {
@@ -1060,6 +1072,13 @@ export function useLedgerStore() {
             status: 'voided',
             updatedAt: serverTimestamp(),
           });
+          if (arRollback) {
+            batch.update(doc(db, 'users', user.uid, 'receivables', arRollback.receivableId), {
+              paidCents: arRollback.nextPaidCents,
+              status: arRollback.nextStatus,
+              updatedAt: serverTimestamp(),
+            });
+          }
           batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
             ownerId: user.uid,
             sequence: auditLog.sequence,
@@ -1082,11 +1101,27 @@ export function useLedgerStore() {
           journalEntries: prev.journalEntries.map((e) =>
             e.id === entryId ? { ...e, status: 'voided' as const } : e,
           ),
+          receivables: arRollback
+            ? (prev.receivables ?? []).map((r) =>
+                r.id === arRollback.receivableId
+                  ? {
+                      ...r,
+                      paidCents: arRollback.nextPaidCents,
+                      status: arRollback.nextStatus,
+                    }
+                  : r,
+              )
+            : prev.receivables,
           auditLogs: [...prev.auditLogs, auditLog],
         }));
       }
 
-      return { ok: true };
+      return {
+        ok: true,
+        message: arRollback
+          ? `Voided ${target.entryNumber} and restored ${formatMoney(arRollback.rollbackCents, current.baseCurrency)} balance to "${arRollback.clientName}".`
+          : undefined,
+      };
     },
     [user, isPeriodClosed, makeNextAuditLog, commitLocal],
   );
@@ -3820,7 +3855,7 @@ export function useLedgerStore() {
       ).slice(0, 240);
 
       const journalEntry: JournalEntry = {
-        id: `je-ar-pay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        id: `je-ar-pay-${target.id}--${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
         ownerId,
         entryNumber: generateEntryNumber(current.journalEntries, period),
         date: input.date,
@@ -4011,6 +4046,72 @@ export function useLedgerStore() {
     [isPeriodClosed, createJournalEntry],
   );
 
+  const restoreVoidedReceivablePayments = useCallback(async (): Promise<StoreActionResult> => {
+    const current = workspaceRef.current;
+    const rollbacks = findUnappliedVoidedPaymentRollbacks({
+      entries: current.journalEntries,
+      receivables: current.receivables ?? [],
+      accounts: current.accounts,
+    });
+    if (rollbacks.length === 0) {
+      return { ok: false, error: 'No unapplied voided receivable payments found.' };
+    }
+
+    const totalRestored = rollbacks.reduce((s, r) => s + r.rollbackCents, 0);
+    const rollbackMap = new Map(rollbacks.map((r) => [r.receivableId, r]));
+
+    const auditLog = makeNextAuditLog(
+      current.auditLogs,
+      'RESTORE_VOIDED_RECEIVABLE',
+      'Receivable',
+      rollbacks[0].receivableId,
+      `Restored ${formatMoney(totalRestored, current.baseCurrency)} from voided payment(s) back to receivables.`,
+    );
+
+    if (user) {
+      const path = `users/${user.uid}/receivables/${rollbacks[0].receivableId}`;
+      try {
+        const batch = writeBatch(db);
+        for (const rb of rollbacks) {
+          batch.update(doc(db, 'users', user.uid, 'receivables', rb.receivableId), {
+            paidCents: rb.nextPaidCents,
+            status: rb.nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+          ownerId: user.uid,
+          sequence: auditLog.sequence,
+          action: auditLog.action,
+          entityType: auditLog.entityType,
+          entityId: auditLog.entityId,
+          summary: auditLog.summary,
+          actorEmail: auditLog.actorEmail,
+          previousHash: auditLog.previousHash,
+          checksum: auditLog.checksum,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, path);
+      }
+    } else {
+      commitLocal((prev) => ({
+        ...prev,
+        receivables: (prev.receivables ?? []).map((r) => {
+          const rb = rollbackMap.get(r.id);
+          return rb ? { ...r, paidCents: rb.nextPaidCents, status: rb.nextStatus } : r;
+        }),
+        auditLogs: [...prev.auditLogs, auditLog],
+      }));
+    }
+
+    return {
+      ok: true,
+      message: `Restored ${formatMoney(totalRestored, current.baseCurrency)} from voided payment(s) back to client balance(s).`,
+    };
+  }, [user, makeNextAuditLog, commitLocal]);
+
   return {
     authReady,
     user,
@@ -4055,6 +4156,7 @@ export function useLedgerStore() {
     recordReceivablePayment,
     deleteReceivable,
     syncReceivablesToLedger,
+    restoreVoidedReceivablePayments,
     syncLocalDataToCloud,
     restoreWorkspaceBackup,
     loginWithGoogle,

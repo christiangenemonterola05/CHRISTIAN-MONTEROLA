@@ -15,6 +15,7 @@ import {
   computeClientReceivableBalances,
   computeReceivableSummary,
   extractReceivableActivity,
+  findUnappliedVoidedPaymentRollbacks,
   formatMoney,
   getDefaultDateForPeriod,
   isReceivableOverdue,
@@ -60,6 +61,7 @@ interface ReceivablesViewProps {
     offsetAccountId: string,
     diffCents: number,
   ) => Promise<StoreActionResult>;
+  onRestoreVoidedPayments?: () => Promise<StoreActionResult>;
 }
 
 type StatusFilter = 'all' | 'open' | 'paid' | 'overdue';
@@ -77,6 +79,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   onRecordPayment,
   onDeleteReceivable,
   onSyncReceivablesToLedger,
+  onRestoreVoidedPayments,
 }) => {
   const todayStr = getDefaultDateForPeriod(activePeriod);
   const realTodayStr = useMemo(() => {
@@ -138,6 +141,21 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
     [journalEntries, accounts],
   );
 
+  const voidedRollbacks = useMemo(
+    () =>
+      findUnappliedVoidedPaymentRollbacks({
+        entries: journalEntries,
+        receivables,
+        accounts,
+      }),
+    [journalEntries, receivables, accounts],
+  );
+
+  const voidedRestoreTotalCents = useMemo(
+    () => voidedRollbacks.reduce((sum, r) => sum + r.rollbackCents, 0),
+    [voidedRollbacks],
+  );
+
   const diffCents = summary.totalOutstandingCents - ledgerReceivableCents;
 
   // Add receivable form state
@@ -193,10 +211,18 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [paymentSaving, setPaymentSaving] = useState(false);
 
+  const openReceivables = useMemo(
+    () =>
+      receivables.filter(
+        (item) => Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0)) > 0,
+      ),
+    [receivables],
+  );
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return receivables.filter((item) => {
-      const remaining = Math.max(0, item.amountCents - item.paidCents);
+      const remaining = Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0));
       const overdue = isReceivableOverdue(item, realTodayStr);
 
       if (selectedClientKey && item.clientName.trim().toLowerCase() !== selectedClientKey) {
@@ -272,13 +298,23 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   };
 
   const openPaymentModal = (item: ReceivableItem) => {
-    const remaining = Math.max(0, item.amountCents - item.paidCents);
+    const remaining = Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0));
     setPaymentTarget(item);
     setPaymentDate(todayStr);
     setPaymentAmountInput((remaining / 100).toFixed(2));
     setPaymentDepositId(cashAccounts[0]?.id ?? '');
     setPaymentNote('');
     setPaymentError(null);
+  };
+
+  const openQuickPaymentForClient = (clientKey?: string | null) => {
+    const match = clientKey
+      ? openReceivables.find((item) => item.clientName.trim().toLowerCase() === clientKey)
+      : undefined;
+    const target = match ?? openReceivables[0];
+    if (target) {
+      openPaymentModal(target);
+    }
   };
 
   const handlePaymentSubmit = async (e: React.FormEvent) => {
@@ -313,13 +349,26 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   return (
     <div className="space-y-5">
       {/* Header */}
-      <div>
-        <h2 className="text-sm font-semibold text-[#E6EDF3] font-display">
-          Receivables (Who Owes You)
-        </h2>
-        <p className="text-xs text-[#8B949E] mt-0.5">
-          Track money you lent out or unpaid invoices per person, record partial or full payments, and view complete payment history.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-[#E6EDF3] font-display">
+            Receivables (Who Owes You)
+          </h2>
+          <p className="text-xs text-[#8B949E] mt-0.5">
+            Track money you lent out or unpaid invoices per person, record partial or full payments, and view complete payment history.
+          </p>
+        </div>
+
+        {openReceivables.length > 0 && (
+          <button
+            type="button"
+            onClick={() => openQuickPaymentForClient(selectedClientKey)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded transition-colors whitespace-nowrap"
+          >
+            <Banknote className="w-3.5 h-3.5" />
+            Record Payment
+          </button>
+        )}
       </div>
 
       {/* Top Summary Cards */}
@@ -393,39 +442,60 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
             </span>
           </div>
 
-          {diffCents !== 0 && syncOffsetAccounts.length > 0 && (
+          {diffCents !== 0 && (syncOffsetAccounts.length > 0 || voidedRollbacks.length > 0) && (
             <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="Account for receivables sync adjustment"
-                value={syncOffsetId || syncOffsetAccounts[0]?.id || ''}
-                onChange={(e) => setSyncOffsetId(e.target.value)}
-                className="px-2.5 py-1.5 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
-              >
-                {syncOffsetAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.code} · {acc.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await onSyncReceivablesToLedger(
-                    todayStr,
-                    syncOffsetId || syncOffsetAccounts[0]?.id || '',
-                    diffCents,
-                  );
-                  setFeedback(
-                    res.ok
-                      ? { ok: true, text: 'Books updated to match your receivables list.' }
-                      : { ok: false, text: res.error ?? 'Could not sync books.' },
-                  );
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded whitespace-nowrap"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Sync Books to Match List
-              </button>
+              {voidedRollbacks.length > 0 && onRestoreVoidedPayments && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await onRestoreVoidedPayments();
+                    setFeedback(
+                      res.ok
+                        ? { ok: true, text: res.message ?? 'Voided payment returned to client balance.' }
+                        : { ok: false, text: res.error ?? 'Could not restore voided payment.' },
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-200 bg-amber-950/60 hover:bg-amber-900/60 border border-amber-700/70 rounded whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Restore Voided Payment ({formatMoney(voidedRestoreTotalCents, currency, true)})
+                </button>
+              )}
+              {syncOffsetAccounts.length > 0 && (
+                <>
+                  <select
+                    aria-label="Account for receivables sync adjustment"
+                    value={syncOffsetId || syncOffsetAccounts[0]?.id || ''}
+                    onChange={(e) => setSyncOffsetId(e.target.value)}
+                    className="px-2.5 py-1.5 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                  >
+                    {syncOffsetAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.code} · {acc.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await onSyncReceivablesToLedger(
+                        todayStr,
+                        syncOffsetId || syncOffsetAccounts[0]?.id || '',
+                        diffCents,
+                      );
+                      setFeedback(
+                        res.ok
+                          ? { ok: true, text: 'Books updated to match your receivables list.' }
+                          : { ok: false, text: res.error ?? 'Could not sync books.' },
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Sync Books to Match List
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -696,7 +766,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                       <th className="py-2 pr-3 text-right">Billed / Lent</th>
                       <th className="py-2 pr-3 text-right">Paid</th>
                       <th className="py-2 pr-3 text-right">Remaining</th>
-                      <th className="py-2 text-right">Filter</th>
+                      <th className="py-2 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1A2230] text-xs">
@@ -736,19 +806,32 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                             {formatMoney(client.remainingCents, currency)}
                           </td>
                           <td className="py-2.5 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSelectedClientKey(isSelected ? null : client.clientKey)
-                              }
-                              className={`px-2.5 py-1 text-[11px] border rounded transition-colors ${
-                                isSelected
-                                  ? 'text-emerald-300 border-emerald-700 bg-emerald-950/40'
-                                  : 'text-[#8B949E] hover:text-[#E6EDF3] border-[#242E3F]'
-                              }`}
-                            >
-                              {isSelected ? 'Showing' : 'View'}
-                            </button>
+                            <div className="inline-flex items-center gap-1.5">
+                              {client.remainingCents > 0 && (
+                                <button
+                                  type="button"
+                                  aria-label={`Record payment for ${client.clientName}`}
+                                  onClick={() => openQuickPaymentForClient(client.clientKey)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-emerald-300 border border-emerald-800/60 bg-emerald-950/30 hover:bg-emerald-900/40 rounded transition-colors"
+                                >
+                                  <Banknote className="w-3 h-3" />
+                                  Pay
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSelectedClientKey(isSelected ? null : client.clientKey)
+                                }
+                                className={`px-2.5 py-1 text-[11px] border rounded transition-colors ${
+                                  isSelected
+                                    ? 'text-emerald-300 border-emerald-700 bg-emerald-950/40'
+                                    : 'text-[#8B949E] hover:text-[#E6EDF3] border-[#242E3F]'
+                                }`}
+                              >
+                                {isSelected ? 'Showing' : 'View'}
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -857,26 +940,26 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="border-b border-[#1E2736] text-[11px] font-medium text-[#6E7681]">
-                        <th className="py-2 pr-3">Person / Client</th>
-                        <th className="py-2 pr-3">Description</th>
-                        <th className="py-2 pr-3">Dates</th>
-                        <th className="py-2 pr-3">Status</th>
-                        <th className="py-2 pr-3 text-right">Amount</th>
-                        <th className="py-2 pr-3 text-right">Paid</th>
-                        <th className="py-2 pr-3 text-right">Balance</th>
+                        <th className="py-2 pr-2.5">Person &amp; Item</th>
+                        <th className="py-2 pr-2.5">Status</th>
+                        <th className="py-2 pr-2.5 text-right">Amount</th>
+                        <th className="py-2 pr-2.5 text-right">Paid</th>
+                        <th className="py-2 pr-2.5 text-right">Balance</th>
                         <th className="py-2 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#1A2230] text-xs">
                       {filteredItems.map((item) => {
-                        const remaining = Math.max(0, item.amountCents - item.paidCents);
+                        const safeAmount = item.amountCents ?? 0;
+                        const safePaid = item.paidCents ?? 0;
+                        const remaining = Math.max(0, safeAmount - safePaid);
                         const overdue = isReceivableOverdue(item, realTodayStr);
                         const statusLabel =
                           remaining <= 0 || item.status === 'paid'
                             ? 'Paid'
                             : overdue
                             ? 'Overdue'
-                            : item.paidCents > 0
+                            : safePaid > 0
                             ? 'Partial'
                             : 'Unpaid';
                         const statusClass =
@@ -890,44 +973,42 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
 
                         return (
                           <tr key={item.id} className="hover:bg-[#151C28]">
-                            <td className="py-2.5 pr-3 text-[#E6EDF3] font-medium whitespace-nowrap">
-                              {item.clientName}
-                            </td>
-                            <td className="py-2.5 pr-3">
-                              <div className="text-[#E6EDF3]">{item.description}</div>
+                            <td className="py-2.5 pr-2.5 min-w-[120px]">
+                              <div className="text-[#E6EDF3] font-medium">{item.clientName}</div>
+                              <div className="text-[#8B949E] text-[11px]">{item.description}</div>
+                              <div className="text-[11px] font-mono text-[#6E7681] mt-0.5">
+                                {item.issueDate}
+                                {item.dueDate && (
+                                  <span className={overdue ? 'text-red-400' : 'text-[#6E7681]'}>
+                                    {' '}· Due {item.dueDate}
+                                  </span>
+                                )}
+                              </div>
                               {item.notes && (
-                                <div className="text-[11px] text-[#6E7681] truncate max-w-[220px]">
+                                <div className="text-[11px] text-[#6E7681] truncate max-w-[200px]">
                                   {item.notes}
                                 </div>
                               )}
                             </td>
-                            <td className="py-2.5 pr-3 font-mono tabular-nums text-[11px] text-[#8B949E] whitespace-nowrap">
-                              <div>{item.issueDate}</div>
-                              {item.dueDate && (
-                                <div className={overdue ? 'text-red-400' : 'text-[#6E7681]'}>
-                                  Due {item.dueDate}
-                                </div>
-                              )}
-                            </td>
-                            <td className={`py-2.5 pr-3 font-mono whitespace-nowrap ${statusClass}`}>
+                            <td className={`py-2.5 pr-2.5 font-mono whitespace-nowrap ${statusClass}`}>
                               {statusLabel}
                             </td>
-                            <td className="py-2.5 pr-3 text-right font-mono tabular-nums text-[#8B949E] whitespace-nowrap">
-                              {formatMoney(item.amountCents, currency)}
+                            <td className="py-2.5 pr-2.5 text-right font-mono tabular-nums text-[#8B949E] whitespace-nowrap">
+                              {formatMoney(safeAmount, currency)}
                             </td>
-                            <td className="py-2.5 pr-3 text-right font-mono tabular-nums text-[#8B949E] whitespace-nowrap">
-                              {formatMoney(item.paidCents, currency)}
+                            <td className="py-2.5 pr-2.5 text-right font-mono tabular-nums text-[#8B949E] whitespace-nowrap">
+                              {formatMoney(safePaid, currency)}
                             </td>
                             <td
-                              className={`py-2.5 pr-3 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                              className={`py-2.5 pr-2.5 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
                                 remaining > 0 ? 'text-emerald-400' : 'text-[#6E7681]'
                               }`}
                             >
                               {formatMoney(remaining, currency)}
                             </td>
                             <td className="py-2.5 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-1.5">
-                                {item.paidCents > 0 && (
+                              <div className="inline-flex items-center gap-1">
+                                {safePaid > 0 && (
                                   <button
                                     type="button"
                                     aria-label={`View payments for ${item.clientName} - ${item.description}`}
@@ -938,7 +1019,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                                     }}
                                     className="px-2 py-1 text-[11px] text-[#8B949E] hover:text-[#E6EDF3] border border-[#242E3F] rounded transition-colors"
                                   >
-                                    Payments
+                                    History
                                   </button>
                                 )}
                                 {remaining > 0 && (
@@ -949,14 +1030,14 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                                     className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-emerald-300 border border-emerald-800/60 bg-emerald-950/30 hover:bg-emerald-900/40 rounded transition-colors"
                                   >
                                     <Banknote className="w-3 h-3" />
-                                    Record Payment
+                                    Pay
                                   </button>
                                 )}
                                 <button
                                   type="button"
                                   aria-label={`Delete ${item.clientName} - ${item.description}`}
                                   onClick={() => onDeleteReceivable(item.id)}
-                                  className="p-1.5 text-[#6E7681] hover:text-red-400 transition-colors"
+                                  className="p-1 text-[#6E7681] hover:text-red-400 transition-colors"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -1062,15 +1143,45 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
             </div>
 
             <form onSubmit={handlePaymentSubmit} className="p-5 space-y-4">
+              {openReceivables.length > 1 && (
+                <div>
+                  <label htmlFor="pay-target" className="block text-xs text-[#8B949E] mb-1">
+                    Applying Payment To
+                  </label>
+                  <select
+                    id="pay-target"
+                    value={paymentTarget.id}
+                    onChange={(e) => {
+                      const next = openReceivables.find((r) => r.id === e.target.value);
+                      if (next) {
+                        const rem = Math.max(0, (next.amountCents ?? 0) - (next.paidCents ?? 0));
+                        setPaymentTarget(next);
+                        setPaymentAmountInput((rem / 100).toFixed(2));
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                  >
+                    {openReceivables.map((item) => {
+                      const rem = Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0));
+                      return (
+                        <option key={item.id} value={item.id}>
+                          {item.clientName} — {item.description} ({formatMoney(rem, currency)} left)
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
+
               <div className="bg-[#0A0E14] border border-[#1E2736] rounded p-3 text-xs space-y-1">
                 <div className="text-[#E6EDF3] font-medium">{paymentTarget.clientName}</div>
                 <div className="text-[#8B949E]">{paymentTarget.description}</div>
                 <div className="flex items-center justify-between pt-1 font-mono tabular-nums text-[11px]">
                   <span className="text-[#6E7681]">
-                    Original: {formatMoney(paymentTarget.amountCents, currency)}
+                    Original: {formatMoney(paymentTarget.amountCents ?? 0, currency)}
                   </span>
                   <span className="text-emerald-400">
-                    Remaining: {formatMoney(Math.max(0, paymentTarget.amountCents - paymentTarget.paidCents), currency)}
+                    Remaining: {formatMoney(Math.max(0, (paymentTarget.amountCents ?? 0) - (paymentTarget.paidCents ?? 0)), currency)}
                   </span>
                 </div>
               </div>

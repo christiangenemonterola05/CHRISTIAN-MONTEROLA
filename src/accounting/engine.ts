@@ -17,6 +17,7 @@ import type {
   NormalBalance,
   ReceivableActivityRow,
   ReceivableItem,
+  ReceivableStatus,
   ReceivableSummary,
   ReconciliationItem,
   ReconciliationSuggestion,
@@ -1425,5 +1426,179 @@ export function extractReceivableActivity(
     return b.entryNumber.localeCompare(a.entryNumber);
   });
 }
+
+export interface ReceivablePaymentRollback {
+  receivableId: string;
+  clientName: string;
+  description: string;
+  rollbackCents: number;
+  nextPaidCents: number;
+  nextStatus: ReceivableStatus;
+}
+
+export function parseReceivableIdFromPaymentEntryId(entryId: string): string | null {
+  if (!entryId.startsWith('je-ar-pay-')) return null;
+  const rest = entryId.slice('je-ar-pay-'.length);
+  const sepIdx = rest.indexOf('--');
+  if (sepIdx <= 0) return null;
+  const id = rest.slice(0, sepIdx).trim();
+  return id || null;
+}
+
+export function findReceivablePaymentRollback(params: {
+  entry: JournalEntry;
+  receivables: ReceivableItem[];
+  accounts: Account[];
+}): ReceivablePaymentRollback | null {
+  const { entry, receivables, accounts } = params;
+  if (!receivables.length) return null;
+
+  const isPaymentEntry =
+    entry.source === 'receivable' ||
+    entry.id.startsWith('je-ar-pay-') ||
+    /^Payment from /i.test(entry.memo);
+  if (!isPaymentEntry) return null;
+
+  const receivableAccountIds = new Set(
+    accounts.filter((a) => a.code === '1200').map((a) => a.id),
+  );
+  const creditLine = entry.lines.find(
+    (l) =>
+      l.creditCents > 0 &&
+      (receivableAccountIds.has(l.accountId) || l.accountCode === '1200'),
+  );
+  const paymentCents = creditLine?.creditCents ?? 0;
+  if (paymentCents <= 0) return null;
+
+  // 1. Exact ID link embedded in newer je-ar-pay-<receivableId>--<suffix> IDs
+  const linkedId = parseReceivableIdFromPaymentEntryId(entry.id);
+  let target: ReceivableItem | undefined = linkedId
+    ? receivables.find((r) => r.id === linkedId)
+    : undefined;
+
+  // 2. Fallback matching for legacy payment entries (memo + line memo + client)
+  if (!target) {
+    const entryMemoLower = entry.memo.trim().toLowerCase();
+    const lineMemosLower = entry.lines.map((l) => l.memo.trim().toLowerCase());
+    const exactMemoMatches = receivables.filter((r) => {
+      if ((r.paidCents ?? 0) <= 0) return false;
+      const client = r.clientName.trim().toLowerCase();
+      const desc = r.description.trim().toLowerCase();
+      if (!client || !desc) return false;
+      const expectedPrefix = `payment from ${client}: ${desc}`;
+      const expectedLinePrefix = `collected from ${client}: ${desc}`;
+      return (
+        entryMemoLower.startsWith(expectedPrefix) ||
+        lineMemosLower.some((m) => m.startsWith(expectedLinePrefix))
+      );
+    });
+
+    if (exactMemoMatches.length > 0) {
+      target =
+        exactMemoMatches.find((r) => (r.paidCents ?? 0) >= paymentCents) ??
+        exactMemoMatches[0];
+    } else {
+      const clientLabel = extractClientLabelFromEntry(entry).trim().toLowerCase();
+      if (clientLabel) {
+        const clientCandidates = receivables.filter(
+          (r) =>
+            (r.paidCents ?? 0) >= paymentCents &&
+            r.clientName.trim().toLowerCase() === clientLabel,
+        );
+        if (clientCandidates.length === 1) {
+          target = clientCandidates[0];
+        }
+      }
+    }
+  }
+
+  if (!target) return null;
+  const currentPaid = Math.max(0, target.paidCents ?? 0);
+  const rollbackCents = Math.min(currentPaid, paymentCents);
+  if (rollbackCents <= 0) return null;
+
+  const nextPaidCents = Math.max(0, currentPaid - rollbackCents);
+  const nextStatus: ReceivableStatus =
+    nextPaidCents >= target.amountCents
+      ? 'paid'
+      : nextPaidCents > 0
+      ? 'partial'
+      : 'unpaid';
+
+  return {
+    receivableId: target.id,
+    clientName: target.clientName,
+    description: target.description,
+    rollbackCents,
+    nextPaidCents,
+    nextStatus,
+  };
+}
+
+export function findUnappliedVoidedPaymentRollbacks(params: {
+  entries: JournalEntry[];
+  receivables: ReceivableItem[];
+  accounts: Account[];
+}): ReceivablePaymentRollback[] {
+  const { entries, receivables, accounts } = params;
+  if (!receivables.length) return [];
+
+  const receivableAccountIds = new Set(
+    accounts.filter((a) => a.code === '1200').map((a) => a.id),
+  );
+  let ledgerReceivableCents = 0;
+  for (const entry of entries) {
+    if (entry.status !== 'posted') continue;
+    for (const line of entry.lines) {
+      if (receivableAccountIds.has(line.accountId) || line.accountCode === '1200') {
+        ledgerReceivableCents += line.debitCents - line.creditCents;
+      }
+    }
+  }
+
+  const listOutstandingCents = receivables.reduce(
+    (sum, item) => sum + Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0)),
+    0,
+  );
+  const diffCents = listOutstandingCents - ledgerReceivableCents;
+  if (diffCents >= 0) return [];
+
+  let remainingGap = -diffCents;
+  const working = receivables.map((r) => ({ ...r }));
+  const accumulated = new Map<string, ReceivablePaymentRollback>();
+
+  const voidedEntries = entries
+    .filter((e) => e.status === 'voided')
+    .sort((a, b) => b.date.localeCompare(a.date) || b.entryNumber.localeCompare(a.entryNumber));
+
+  for (const entry of voidedEntries) {
+    if (remainingGap <= 0) break;
+    const rollback = findReceivablePaymentRollback({
+      entry,
+      receivables: working,
+      accounts,
+    });
+    if (!rollback || rollback.rollbackCents > remainingGap) continue;
+
+    const target = working.find((r) => r.id === rollback.receivableId);
+    if (!target) continue;
+    target.paidCents = rollback.nextPaidCents;
+    target.status = rollback.nextStatus;
+    remainingGap -= rollback.rollbackCents;
+
+    const existing = accumulated.get(rollback.receivableId);
+    accumulated.set(rollback.receivableId, {
+      receivableId: rollback.receivableId,
+      clientName: rollback.clientName,
+      description: rollback.description,
+      rollbackCents: (existing?.rollbackCents ?? 0) + rollback.rollbackCents,
+      nextPaidCents: rollback.nextPaidCents,
+      nextStatus: rollback.nextStatus,
+    });
+  }
+
+  return Array.from(accumulated.values());
+}
+
 
 
