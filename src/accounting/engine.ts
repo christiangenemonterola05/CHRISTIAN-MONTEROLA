@@ -6,6 +6,7 @@ import type {
   Budget,
   BudgetProgress,
   CashFlowReport,
+  ClientReceivableBalance,
   CurrencyCode,
   FixedAsset,
   IncomeStatementReport,
@@ -14,6 +15,9 @@ import type {
   JournalLine,
   MonthlyTrendPoint,
   NormalBalance,
+  ReceivableActivityRow,
+  ReceivableItem,
+  ReceivableSummary,
   ReconciliationItem,
   ReconciliationSuggestion,
   StatementLine,
@@ -1182,3 +1186,244 @@ export function buildFixedAssetSaleLines(params: {
 
   return lines;
 }
+
+function getTodayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function isReceivableOverdue(item: ReceivableItem, asOfDate: string = getTodayIsoDate()): boolean {
+  const remaining = Math.max(0, item.amountCents - item.paidCents);
+  if (remaining <= 0 || item.status === 'paid') return false;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(item.dueDate)) return false;
+  return item.dueDate < asOfDate;
+}
+
+export function computeReceivableSummary(
+  items: ReceivableItem[],
+  asOfDate: string = getTodayIsoDate(),
+): ReceivableSummary {
+  let totalBilledCents = 0;
+  let totalPaidCents = 0;
+  let totalOutstandingCents = 0;
+  let openCount = 0;
+  let overdueCount = 0;
+  const openClients = new Set<string>();
+
+  for (const item of items) {
+    const amount = Math.max(0, Math.round(item.amountCents));
+    const paid = Math.min(amount, Math.max(0, Math.round(item.paidCents)));
+    const remaining = Math.max(0, amount - paid);
+    totalBilledCents += amount;
+    totalPaidCents += paid;
+    totalOutstandingCents += remaining;
+    if (remaining > 0) {
+      openCount++;
+      const key = item.clientName.trim().toLowerCase();
+      if (key) openClients.add(key);
+      if (isReceivableOverdue(item, asOfDate)) {
+        overdueCount++;
+      }
+    }
+  }
+
+  return {
+    totalBilledCents,
+    totalPaidCents,
+    totalOutstandingCents,
+    openCount,
+    overdueCount,
+    clientCount: openClients.size,
+  };
+}
+
+export function computeClientReceivableBalances(
+  items: ReceivableItem[],
+  asOfDate: string = getTodayIsoDate(),
+): ClientReceivableBalance[] {
+  const grouped = new Map<string, ClientReceivableBalance>();
+
+  for (const item of items) {
+    const displayName = item.clientName.trim() || 'Unnamed Client';
+    const key = displayName.toLowerCase();
+    const amount = Math.max(0, Math.round(item.amountCents));
+    const paid = Math.min(amount, Math.max(0, Math.round(item.paidCents)));
+    const remaining = Math.max(0, amount - paid);
+    const isOpen = remaining > 0;
+    const isOverdue = isReceivableOverdue(item, asOfDate);
+
+    const existing = grouped.get(key);
+    if (!existing) {
+      grouped.set(key, {
+        clientKey: key,
+        clientName: displayName,
+        totalBilledCents: amount,
+        totalPaidCents: paid,
+        remainingCents: remaining,
+        itemCount: 1,
+        openCount: isOpen ? 1 : 0,
+        overdueCount: isOverdue ? 1 : 0,
+        earliestDueDate: isOpen && /^\d{4}-\d{2}-\d{2}$/.test(item.dueDate) ? item.dueDate : '',
+      });
+    } else {
+      existing.totalBilledCents += amount;
+      existing.totalPaidCents += paid;
+      existing.remainingCents += remaining;
+      existing.itemCount += 1;
+      if (isOpen) {
+        existing.openCount += 1;
+        if (
+          /^\d{4}-\d{2}-\d{2}$/.test(item.dueDate) &&
+          (!existing.earliestDueDate || item.dueDate < existing.earliestDueDate)
+        ) {
+          existing.earliestDueDate = item.dueDate;
+        }
+      }
+      if (isOverdue) {
+        existing.overdueCount += 1;
+      }
+    }
+  }
+
+  return Array.from(grouped.values()).sort((a, b) => {
+    if (b.remainingCents !== a.remainingCents) {
+      return b.remainingCents - a.remainingCents;
+    }
+    return a.clientName.localeCompare(b.clientName);
+  });
+}
+
+export function buildReceivableCreateLines(params: {
+  clientName: string;
+  description: string;
+  amountCents: number;
+  receivableAcc: Account;
+  creditAcc: Account;
+}): JournalLine[] {
+  const { clientName, description, amountCents, receivableAcc, creditAcc } = params;
+  if (amountCents <= 0) return [];
+  const label = `${clientName.trim()}: ${description.trim()}`.slice(0, 120);
+  return [
+    {
+      accountId: receivableAcc.id,
+      accountCode: receivableAcc.code,
+      accountName: receivableAcc.name,
+      debitCents: amountCents,
+      creditCents: 0,
+      memo: `Owed by ${label}`.slice(0, 120),
+    },
+    {
+      accountId: creditAcc.id,
+      accountCode: creditAcc.code,
+      accountName: creditAcc.name,
+      debitCents: 0,
+      creditCents: amountCents,
+      memo: label,
+    },
+  ];
+}
+
+export function buildReceivablePaymentLines(params: {
+  clientName: string;
+  description: string;
+  paymentCents: number;
+  depositAcc: Account;
+  receivableAcc: Account;
+}): JournalLine[] {
+  const { clientName, description, paymentCents, depositAcc, receivableAcc } = params;
+  if (paymentCents <= 0) return [];
+  const label = `${clientName.trim()}: ${description.trim()}`.slice(0, 120);
+  return [
+    {
+      accountId: depositAcc.id,
+      accountCode: depositAcc.code,
+      accountName: depositAcc.name,
+      debitCents: paymentCents,
+      creditCents: 0,
+      memo: `Collected from ${label}`.slice(0, 120),
+    },
+    {
+      accountId: receivableAcc.id,
+      accountCode: receivableAcc.code,
+      accountName: receivableAcc.name,
+      debitCents: 0,
+      creditCents: paymentCents,
+      memo: `Reduced balance owed by ${clientName.trim()}`.slice(0, 120),
+    },
+  ];
+}
+
+function extractClientLabelFromEntry(entry: JournalEntry): string {
+  const payMatch = /^Payment from ([^:]+):/i.exec(entry.memo);
+  if (payMatch?.[1]) return payMatch[1].trim();
+  const addMatch = /^Receivable:\s*([^—]+)—/i.exec(entry.memo);
+  if (addMatch?.[1]) return addMatch[1].trim();
+  if (entry.reference.startsWith('PAY-') || entry.reference.startsWith('AR-')) {
+    return entry.reference.replace(/^(PAY-|AR-)/, '').trim();
+  }
+  return '';
+}
+
+export function extractReceivableActivity(
+  entries: JournalEntry[],
+  accounts: Account[],
+): ReceivableActivityRow[] {
+  const accMap = new Map(accounts.map((a) => [a.id, a]));
+  const receivableIds = new Set(
+    accounts.filter((a) => a.code === '1200').map((a) => a.id),
+  );
+  if (receivableIds.size === 0) return [];
+
+  const rows: ReceivableActivityRow[] = [];
+  for (const entry of entries) {
+    if (entry.status !== 'posted') continue;
+    const arLine = entry.lines.find((l) => receivableIds.has(l.accountId));
+    if (!arLine) continue;
+
+    const otherLines = entry.lines.filter((l) => !receivableIds.has(l.accountId));
+    const primaryOther = otherLines[0];
+    const otherAcc = primaryOther ? accMap.get(primaryOther.accountId) : undefined;
+    const counterAccountLabel = otherAcc
+      ? `${otherAcc.code} · ${otherAcc.name}`
+      : primaryOther
+      ? `${primaryOther.accountCode} · ${primaryOther.accountName}`
+      : 'Other Account';
+
+    const clientLabel = extractClientLabelFromEntry(entry);
+
+    if (arLine.creditCents > 0) {
+      rows.push({
+        entryId: entry.id,
+        entryNumber: entry.entryNumber,
+        date: entry.date,
+        kind: 'payment',
+        clientLabel,
+        memo: entry.memo,
+        counterAccountLabel,
+        amountCents: arLine.creditCents,
+      });
+    } else if (arLine.debitCents > 0) {
+      const isLoan = Boolean(otherAcc?.isCash);
+      rows.push({
+        entryId: entry.id,
+        entryNumber: entry.entryNumber,
+        date: entry.date,
+        kind: isLoan ? 'loan' : 'charge',
+        clientLabel,
+        memo: entry.memo,
+        counterAccountLabel,
+        amountCents: arLine.debitCents,
+      });
+    }
+  }
+
+  return rows.sort((a, b) => {
+    if (b.date !== a.date) return b.date.localeCompare(a.date);
+    return b.entryNumber.localeCompare(a.entryNumber);
+  });
+}
+
+

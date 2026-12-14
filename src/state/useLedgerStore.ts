@@ -22,6 +22,8 @@ import {
   buildFixedAssetSaleLines,
   buildInventorySaleLines,
   buildInventoryUseLines,
+  buildReceivableCreateLines,
+  buildReceivablePaymentLines,
   computeAuditChecksum,
   computeMonthlyDepreciationBatch,
   formatMoney,
@@ -52,6 +54,7 @@ import type {
   JournalEntry,
   JournalLine,
   JournalStatus,
+  ReceivableItem,
   ReconciliationItem,
   RecurringBill,
   WorkspaceState,
@@ -97,6 +100,7 @@ function loadLocalWorkspace(): WorkspaceState {
           fixedAssets: Array.isArray(parsed.fixedAssets) ? parsed.fixedAssets : [],
           inventoryItems: Array.isArray(parsed.inventoryItems) ? parsed.inventoryItems : [],
           recurringBills: Array.isArray(parsed.recurringBills) ? parsed.recurringBills : [],
+          receivables: Array.isArray(parsed.receivables) ? parsed.receivables : [],
         };
       }
     }
@@ -134,6 +138,7 @@ const EMPTY_LOCAL_SUMMARY: LocalSyncSummary = {
   fixedAssetCount: 0,
   inventoryCount: 0,
   recurringBillCount: 0,
+  receivableCount: 0,
   customAccountCount: 0,
   totalCount: 0,
 };
@@ -405,6 +410,32 @@ export function useLedgerStore() {
         );
       }
 
+      for (const rec of local.receivables ?? []) {
+        if (rec.amountCents <= 0) continue;
+        const id = toSafeFirestoreId(rec.id, 'ar');
+        const amountCents = Math.max(1, Math.round(rec.amountCents));
+        const paidCents = Math.min(amountCents, Math.max(0, Math.round(rec.paidCents || 0)));
+        const status = paidCents >= amountCents ? 'paid' : paidCents > 0 ? 'partial' : 'unpaid';
+        const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(rec.dueDate) ? rec.dueDate : '';
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'receivables', id), {
+            ownerId: uid,
+            clientName: (rec.clientName || 'Client').slice(0, 100),
+            description: (rec.description || 'Receivable').slice(0, 160),
+            issueDate: /^\d{4}-\d{2}-\d{2}$/.test(rec.issueDate)
+              ? rec.issueDate
+              : new Date().toISOString().slice(0, 10),
+            dueDate,
+            amountCents,
+            paidCents,
+            status,
+            notes: (rec.notes || '').slice(0, 200),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
       if (options.isNewWorkspace) {
         for (const log of local.auditLogs) {
           const id = toSafeFirestoreId(log.id, 'log');
@@ -621,6 +652,9 @@ export function useLedgerStore() {
       });
       subscribeSubcollection<RecurringBill>('recurringBills', 'dueDay', 'asc', (recurringBills) => {
         setWorkspace((prev) => ({ ...prev, recurringBills }));
+      });
+      subscribeSubcollection<ReceivableItem>('receivables', 'issueDate', 'desc', (receivables) => {
+        setWorkspace((prev) => ({ ...prev, receivables }));
       });
       subscribeSubcollection<AuditLogEntry>('auditLogs', 'sequence', 'asc', (auditLogs) => {
         setWorkspace((prev) => ({ ...prev, auditLogs }));
@@ -3370,6 +3404,7 @@ export function useLedgerStore() {
         'journalEntries',
         'budgets',
         'recurringBills',
+        'receivables',
         'reconciliationItems',
         'closedPeriods',
         'fixedAssets',
@@ -3482,6 +3517,7 @@ export function useLedgerStore() {
           'journalEntries',
           'budgets',
           'recurringBills',
+          'receivables',
           'reconciliationItems',
           'closedPeriods',
           'fixedAssets',
@@ -3540,6 +3576,441 @@ export function useLedgerStore() {
     [user, ownerId, uploadLocalWorkspaceToFirestore],
   );
 
+  const addReceivable = useCallback(
+    async (input: {
+      clientName: string;
+      description: string;
+      issueDate: string;
+      dueDate?: string;
+      amountCents: number;
+      notes?: string;
+      alsoPostEntry?: boolean;
+      creditAccountId?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const cleanClient = input.clientName.trim().slice(0, 100);
+      const cleanDesc = input.description.trim().slice(0, 160);
+      const cleanDue = (input.dueDate ?? '').trim();
+      const cleanNotes = (input.notes ?? '').trim().slice(0, 200);
+
+      if (!cleanClient) {
+        return { ok: false, error: 'Please enter the client or person name.' };
+      }
+      if (!cleanDesc) {
+        return { ok: false, error: 'Please enter what this balance is for.' };
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.issueDate)) {
+        return { ok: false, error: 'Please select a valid date (YYYY-MM-DD).' };
+      }
+      if (cleanDue && !/^\d{4}-\d{2}-\d{2}$/.test(cleanDue)) {
+        return { ok: false, error: 'Due date must be a valid date (YYYY-MM-DD).' };
+      }
+      if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) {
+        return { ok: false, error: 'Amount owed must be greater than zero.' };
+      }
+
+      const period = input.issueDate.slice(0, 7);
+      if (input.alsoPostEntry && isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Uncheck posting or pick an open date.` };
+      }
+
+      const receivableAcc =
+        current.accounts.find((a) => a.code === '1200') ??
+        current.accounts.find((a) => a.type === 'asset' && !a.isCash);
+      const creditAcc =
+        current.accounts.find((a) => a.id === input.creditAccountId) ??
+        current.accounts.find((a) => a.code === '4020') ??
+        current.accounts.find((a) => a.type === 'revenue') ??
+        current.accounts.find((a) => a.code === '3010');
+
+      if (input.alsoPostEntry && (!receivableAcc || !creditAcc)) {
+        return { ok: false, error: 'Required Money Owed to You (1200) or offset account is missing.' };
+      }
+      if (input.alsoPostEntry && receivableAcc && creditAcc && receivableAcc.id === creditAcc.id) {
+        return { ok: false, error: 'Please choose a different offset account than 1200.' };
+      }
+
+      const id = `ar-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const item: ReceivableItem = {
+        id,
+        ownerId,
+        clientName: cleanClient,
+        description: cleanDesc,
+        issueDate: input.issueDate,
+        dueDate: cleanDue,
+        amountCents: input.amountCents,
+        paidCents: 0,
+        status: 'unpaid',
+        notes: cleanNotes,
+      };
+
+      let journalEntry: JournalEntry | null = null;
+      if (input.alsoPostEntry && receivableAcc && creditAcc) {
+        const lines = buildReceivableCreateLines({
+          clientName: cleanClient,
+          description: cleanDesc,
+          amountCents: input.amountCents,
+          receivableAcc,
+          creditAcc,
+        });
+        const check = validateJournalEntryLines(lines, current.accounts, current.baseCurrency);
+        if (!check.valid) {
+          return { ok: false, error: check.error ?? 'Could not build balanced entry.' };
+        }
+        journalEntry = {
+          id: `je-ar-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          ownerId,
+          entryNumber: generateEntryNumber(current.journalEntries, period),
+          date: input.issueDate,
+          period,
+          memo: `Receivable: ${cleanClient} — ${cleanDesc}`.slice(0, 240),
+          reference: `AR-${cleanClient}`.slice(0, 64).toUpperCase(),
+          receiptNote: '',
+          source: 'receivable',
+          status: 'posted',
+          reconciled: false,
+          totalCents: input.amountCents,
+          lines,
+        };
+      }
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'ADD_RECEIVABLE',
+        'Receivable',
+        id,
+        `Added receivable from "${cleanClient}" (${formatMoney(input.amountCents, current.baseCurrency)}): ${cleanDesc}.`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/receivables/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'receivables', id), {
+            ownerId: user.uid,
+            clientName: item.clientName,
+            description: item.description,
+            issueDate: item.issueDate,
+            dueDate: item.dueDate,
+            amountCents: item.amountCents,
+            paidCents: item.paidCents,
+            status: item.status,
+            notes: item.notes,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          if (journalEntry) {
+            batch.set(doc(db, 'users', user.uid, 'journalEntries', journalEntry.id), {
+              ownerId: user.uid,
+              entryNumber: journalEntry.entryNumber,
+              date: journalEntry.date,
+              period: journalEntry.period,
+              memo: journalEntry.memo,
+              reference: journalEntry.reference,
+              receiptNote: '',
+              source: journalEntry.source,
+              status: journalEntry.status,
+              reconciled: journalEntry.reconciled,
+              totalCents: journalEntry.totalCents,
+              lines: journalEntry.lines,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          receivables: [item, ...(prev.receivables ?? [])],
+          journalEntries: journalEntry ? [journalEntry, ...prev.journalEntries] : prev.journalEntries,
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const recordReceivablePayment = useCallback(
+    async (input: {
+      receivableId: string;
+      date: string;
+      paymentCents: number;
+      depositAccountId: string;
+      note?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = (current.receivables ?? []).find((r) => r.id === input.receivableId);
+      if (!target) {
+        return { ok: false, error: 'Receivable not found.' };
+      }
+      const remainingCents = Math.max(0, target.amountCents - target.paidCents);
+      if (remainingCents <= 0 || target.status === 'paid') {
+        return { ok: false, error: 'This balance is already fully paid.' };
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+        return { ok: false, error: 'Please select a valid payment date (YYYY-MM-DD).' };
+      }
+      const period = input.date.slice(0, 7);
+      if (isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Pick an open date.` };
+      }
+      if (!Number.isInteger(input.paymentCents) || input.paymentCents <= 0) {
+        return { ok: false, error: 'Payment amount must be greater than zero.' };
+      }
+      if (input.paymentCents > remainingCents) {
+        return {
+          ok: false,
+          error: `Payment cannot exceed the remaining balance (${formatMoney(remainingCents, current.baseCurrency)}).`,
+        };
+      }
+
+      const depositAcc =
+        current.accounts.find((a) => a.id === input.depositAccountId) ??
+        current.accounts.find((a) => a.isCash);
+      const receivableAcc =
+        current.accounts.find((a) => a.code === '1200') ??
+        current.accounts.find((a) => a.type === 'asset' && !a.isCash);
+      if (!depositAcc || !receivableAcc) {
+        return { ok: false, error: 'Required cash/bank or Money Owed to You (1200) account is missing.' };
+      }
+      if (depositAcc.id === receivableAcc.id) {
+        return { ok: false, error: 'Deposit account must be a cash or bank account.' };
+      }
+
+      const lines = buildReceivablePaymentLines({
+        clientName: target.clientName,
+        description: target.description,
+        paymentCents: input.paymentCents,
+        depositAcc,
+        receivableAcc,
+      });
+      const check = validateJournalEntryLines(lines, current.accounts, current.baseCurrency);
+      if (!check.valid) {
+        return { ok: false, error: check.error ?? 'Could not build balanced payment entry.' };
+      }
+
+      const nextPaidCents = target.paidCents + input.paymentCents;
+      const nextStatus: ReceivableItem['status'] =
+        nextPaidCents >= target.amountCents ? 'paid' : 'partial';
+      const cleanNote = input.note?.trim();
+      const paymentTag = `Paid ${formatMoney(input.paymentCents, current.baseCurrency)} on ${input.date}`;
+      const nextNotes = [target.notes, cleanNote || paymentTag].filter(Boolean).join(' · ').slice(0, 200);
+
+      const memo = (
+        cleanNote
+          ? `Payment from ${target.clientName}: ${target.description} — ${cleanNote}`
+          : `Payment from ${target.clientName}: ${target.description}`
+      ).slice(0, 240);
+
+      const journalEntry: JournalEntry = {
+        id: `je-ar-pay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        ownerId,
+        entryNumber: generateEntryNumber(current.journalEntries, period),
+        date: input.date,
+        period,
+        memo,
+        reference: `PAY-${target.clientName}`.slice(0, 64).toUpperCase(),
+        receiptNote: '',
+        source: 'receivable',
+        status: 'posted',
+        reconciled: false,
+        totalCents: input.paymentCents,
+        lines,
+      };
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'COLLECT_RECEIVABLE',
+        'Receivable',
+        target.id,
+        `Collected ${formatMoney(input.paymentCents, current.baseCurrency)} from "${target.clientName}" (${target.description}).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/receivables/${target.id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'receivables', target.id), {
+            paidCents: nextPaidCents,
+            status: nextStatus,
+            notes: nextNotes,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'journalEntries', journalEntry.id), {
+            ownerId: user.uid,
+            entryNumber: journalEntry.entryNumber,
+            date: journalEntry.date,
+            period: journalEntry.period,
+            memo: journalEntry.memo,
+            reference: journalEntry.reference,
+            receiptNote: '',
+            source: journalEntry.source,
+            status: journalEntry.status,
+            reconciled: journalEntry.reconciled,
+            totalCents: journalEntry.totalCents,
+            lines: journalEntry.lines,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          receivables: (prev.receivables ?? []).map((r) =>
+            r.id === target.id
+              ? { ...r, paidCents: nextPaidCents, status: nextStatus, notes: nextNotes }
+              : r,
+          ),
+          journalEntries: [journalEntry, ...prev.journalEntries],
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return {
+        ok: true,
+        message:
+          nextStatus === 'paid'
+            ? `Marked "${target.clientName}" (${target.description}) as paid in full.`
+            : `Recorded ${formatMoney(input.paymentCents, current.baseCurrency)} partial payment from "${target.clientName}".`,
+      };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const deleteReceivable = useCallback(
+    async (receivableId: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = (current.receivables ?? []).find((r) => r.id === receivableId);
+      if (!target) return;
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'DELETE_RECEIVABLE',
+        'Receivable',
+        receivableId,
+        `Removed receivable "${target.clientName}" (${target.description}).`,
+      );
+
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'receivables', receivableId));
+          await persistAuditLogFirestore(auditLog);
+        } catch (error) {
+          handleFirestoreError(
+            error,
+            OperationType.DELETE,
+            `users/${user.uid}/receivables/${receivableId}`,
+          );
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          receivables: (prev.receivables ?? []).filter((r) => r.id !== receivableId),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, persistAuditLogFirestore, commitLocal],
+  );
+
+  const syncReceivablesToLedger = useCallback(
+    async (date: string, offsetAccountId: string, diffCents: number): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      if (diffCents === 0) return { ok: true };
+      const period = date.slice(0, 7);
+      if (isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed.` };
+      }
+      const receivableAcc = current.accounts.find((a) => a.code === '1200');
+      const offsetAcc = current.accounts.find((a) => a.id === offsetAccountId);
+      if (!receivableAcc || !offsetAcc) {
+        return { ok: false, error: 'Money Owed to You (1200) or offset account not found.' };
+      }
+
+      const absCents = Math.abs(diffCents);
+      const isIncrease = diffCents > 0;
+      const lines: JournalLine[] = isIncrease
+        ? [
+            {
+              accountId: receivableAcc.id,
+              accountCode: receivableAcc.code,
+              accountName: receivableAcc.name,
+              debitCents: absCents,
+              creditCents: 0,
+              memo: 'Receivables balance sync up',
+            },
+            {
+              accountId: offsetAcc.id,
+              accountCode: offsetAcc.code,
+              accountName: offsetAcc.name,
+              debitCents: 0,
+              creditCents: absCents,
+              memo: 'Receivables adjustment',
+            },
+          ]
+        : [
+            {
+              accountId: offsetAcc.id,
+              accountCode: offsetAcc.code,
+              accountName: offsetAcc.name,
+              debitCents: absCents,
+              creditCents: 0,
+              memo: 'Receivables adjustment down',
+            },
+            {
+              accountId: receivableAcc.id,
+              accountCode: receivableAcc.code,
+              accountName: receivableAcc.name,
+              debitCents: 0,
+              creditCents: absCents,
+              memo: 'Receivables balance sync down',
+            },
+          ];
+
+      return createJournalEntry({
+        date,
+        memo: `Receivables List Sync (${isIncrease ? 'Increase' : 'Decrease'})`,
+        reference: `AR-SYNC-${period}`,
+        source: 'receivable',
+        status: 'posted',
+        lines,
+      });
+    },
+    [isPeriodClosed, createJournalEntry],
+  );
+
   return {
     authReady,
     user,
@@ -3580,6 +4051,10 @@ export function useLedgerStore() {
     sellOrUseInventoryItem,
     deleteInventoryItem,
     syncInventoryToLedger,
+    addReceivable,
+    recordReceivablePayment,
+    deleteReceivable,
+    syncReceivablesToLedger,
     syncLocalDataToCloud,
     restoreWorkspaceBackup,
     loginWithGoogle,

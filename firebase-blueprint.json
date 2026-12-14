@@ -126,7 +126,7 @@
         },
         "source": {
           "type": "string",
-          "enum": ["manual", "quick_expense", "quick_income", "payable_payment", "asset_purchase", "depreciation", "inventory_adjust", "reconciliation", "closing", "reversal"],
+          "enum": ["manual", "quick_expense", "quick_income", "payable_payment", "asset_purchase", "depreciation", "inventory_adjust", "receivable", "reconciliation", "closing", "reversal"],
           "maxLength": 24
         },
         "status": {
@@ -491,6 +491,59 @@
         }
       },
       "required": ["ownerId", "name", "dueDay", "amountCents", "targetAccountId", "paymentAccountId", "notes", "isActive", "lastLoggedPeriod", "createdAt", "updatedAt"]
+    },
+    "Receivable": {
+      "title": "Receivable",
+      "description": "Individual customer or person balance owed to the user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "issueDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "amountCents": {
+          "type": "integer"
+        },
+        "paidCents": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["unpaid", "partial", "paid"],
+          "maxLength": 12
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "clientName", "description", "issueDate", "dueDate", "amountCents", "paidCents", "status", "notes", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -533,6 +586,10 @@
     "/users/{userId}/recurringBills/{billId}": {
       "schema": { "$ref": "#/entities/RecurringBill" },
       "description": "User-scoped recurring monthly bill and income schedules."
+    },
+    "/users/{userId}/receivables/{receivableId}": {
+      "schema": { "$ref": "#/entities/Receivable" },
+      "description": "User-scoped customer and personal receivables balances."
     }
   }
 }

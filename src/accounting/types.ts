@@ -34,6 +34,7 @@ export type JournalSource =
   | 'asset_purchase'
   | 'depreciation'
   | 'inventory_adjust'
+  | 'receivable'
   | 'reconciliation'
   | 'closing'
   | 'reversal';
@@ -159,6 +160,57 @@ export interface RecurringBill {
   updatedAt?: string;
 }
 
+export type ReceivableStatus = 'unpaid' | 'partial' | 'paid';
+
+export interface ReceivableItem {
+  id: string;
+  ownerId: string;
+  clientName: string;
+  description: string;
+  issueDate: string; // YYYY-MM-DD
+  dueDate: string; // '' or YYYY-MM-DD
+  amountCents: number;
+  paidCents: number;
+  status: ReceivableStatus;
+  notes: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ReceivableSummary {
+  totalBilledCents: number;
+  totalPaidCents: number;
+  totalOutstandingCents: number;
+  openCount: number;
+  overdueCount: number;
+  clientCount: number;
+}
+
+export interface ClientReceivableBalance {
+  clientKey: string;
+  clientName: string;
+  totalBilledCents: number;
+  totalPaidCents: number;
+  remainingCents: number;
+  itemCount: number;
+  openCount: number;
+  overdueCount: number;
+  earliestDueDate: string;
+}
+
+export type ReceivableActivityKind = 'payment' | 'loan' | 'charge';
+
+export interface ReceivableActivityRow {
+  entryId: string;
+  entryNumber: string;
+  date: string;
+  kind: ReceivableActivityKind;
+  clientLabel: string;
+  memo: string;
+  counterAccountLabel: string;
+  amountCents: number;
+}
+
 export interface TrialBalanceRow {
   accountId: string;
   code: string;
@@ -257,4 +309,5 @@ export interface WorkspaceState {
   fixedAssets: FixedAsset[];
   inventoryItems: InventoryItem[];
   recurringBills?: RecurringBill[];
+  receivables?: ReceivableItem[];
 }

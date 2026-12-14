@@ -9,6 +9,7 @@ export interface LocalSyncSummary {
   fixedAssetCount: number;
   inventoryCount: number;
   recurringBillCount: number;
+  receivableCount: number;
   customAccountCount: number;
   totalCount: number;
 }
@@ -40,6 +41,7 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
   const fixedAssetCount = local.fixedAssets.length;
   const inventoryCount = local.inventoryItems.length;
   const recurringBillCount = (local.recurringBills ?? []).length;
+  const receivableCount = (local.receivables ?? []).length;
 
   const totalCount =
     entryCount +
@@ -49,6 +51,7 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
     fixedAssetCount +
     inventoryCount +
     recurringBillCount +
+    receivableCount +
     customAccountCount;
 
   return {
@@ -59,6 +62,7 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
     fixedAssetCount,
     inventoryCount,
     recurringBillCount,
+    receivableCount,
     customAccountCount,
     totalCount,
   };
@@ -104,6 +108,7 @@ export function buildWorkspaceBackupPayload(workspace: WorkspaceState): Workspac
       fixedAssets: workspace.fixedAssets,
       inventoryItems: workspace.inventoryItems,
       recurringBills: workspace.recurringBills ?? [],
+      receivables: workspace.receivables ?? [],
     },
   };
 }
@@ -187,6 +192,12 @@ export function parseWorkspaceBackupJson(
       recurringBills: Array.isArray(candidate.recurringBills)
         ? (candidate.recurringBills as NonNullable<WorkspaceState['recurringBills']>).map((rb) => ({
             ...rb,
+            ownerId,
+          }))
+        : [],
+      receivables: Array.isArray(candidate.receivables)
+        ? (candidate.receivables as NonNullable<WorkspaceState['receivables']>).map((rec) => ({
+            ...rec,
             ownerId,
           }))
         : [],

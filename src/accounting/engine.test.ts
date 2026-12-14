@@ -6,22 +6,28 @@ import {
   buildFixedAssetSaleLines,
   buildInventorySaleLines,
   buildInventoryUseLines,
+  buildReceivableCreateLines,
+  buildReceivablePaymentLines,
   buildReversalEntry,
   buildRollingPeriods,
   computeAuditChecksum,
   computeBalanceSheet,
   computeBudgetProgress,
   computeCashFlowStatement,
+  computeClientReceivableBalances,
   computeFixedAssetSummary,
   computeIncomeStatement,
   computeInventorySummary,
   computeMonthlyDepreciationBatch,
   computeRealTimeCashOutflowCents,
+  computeReceivableSummary,
   computeTrialBalance,
+  extractReceivableActivity,
   formatMoney,
   getCurrentPeriod,
   getDateForPeriodAndDay,
   getDefaultDateForPeriod,
+  isReceivableOverdue,
   runAutoReconciliation,
   shiftPeriod,
   validateJournalEntryLines,
@@ -41,6 +47,7 @@ import type {
   FixedAsset,
   InventoryItem,
   JournalEntry,
+  ReceivableItem,
   ReconciliationItem,
 } from './types';
 
@@ -822,3 +829,250 @@ test('buildWorkspaceBackupPayload and parseWorkspaceBackupJson round-trip and re
   const invalid = parseWorkspaceBackupJson('{"not":"valid"}', 'user-b');
   assert.equal(invalid.ok, false);
 });
+
+test('receivables summary, per-client balance grouping, overdue check, and balanced journal entries', () => {
+  const accounts = createCleanAccounts('test-user');
+  const receivableAcc = accounts.find((a) => a.code === '1200')!;
+  const otherIncomeAcc = accounts.find((a) => a.code === '4020')!;
+  const bankAcc = accounts.find((a) => a.code === '1020')!;
+
+  const items: ReceivableItem[] = [
+    {
+      id: 'ar-1',
+      ownerId: 'test-user',
+      clientName: 'Maria Santos',
+      description: 'Website Design',
+      issueDate: '2026-12-01',
+      dueDate: '2026-12-10', // overdue as of 2026-12-13
+      amountCents: 500000,
+      paidCents: 200000,
+      status: 'partial',
+      notes: '',
+    },
+    {
+      id: 'ar-2',
+      ownerId: 'test-user',
+      clientName: 'maria santos',
+      description: 'SEO Audit',
+      issueDate: '2026-12-05',
+      dueDate: '2026-12-20',
+      amountCents: 300000,
+      paidCents: 0,
+      status: 'unpaid',
+      notes: '',
+    },
+    {
+      id: 'ar-3',
+      ownerId: 'test-user',
+      clientName: 'Juan Dela Cruz',
+      description: 'Cash Advance',
+      issueDate: '2026-12-02',
+      dueDate: '',
+      amountCents: 400000,
+      paidCents: 400000,
+      status: 'paid',
+      notes: '',
+    },
+  ];
+
+  assert.equal(isReceivableOverdue(items[0], '2026-12-13'), true);
+  assert.equal(isReceivableOverdue(items[1], '2026-12-13'), false);
+  assert.equal(isReceivableOverdue(items[2], '2026-12-13'), false);
+
+  const summary = computeReceivableSummary(items, '2026-12-13');
+  assert.equal(summary.totalBilledCents, 1200000);
+  assert.equal(summary.totalPaidCents, 600000);
+  assert.equal(summary.totalOutstandingCents, 600000);
+  assert.equal(summary.openCount, 2);
+  assert.equal(summary.overdueCount, 1);
+  assert.equal(summary.clientCount, 1); // Only Maria Santos still owes money
+
+  const byClient = computeClientReceivableBalances(items, '2026-12-13');
+  assert.equal(byClient.length, 2);
+  assert.equal(byClient[0].clientName, 'Maria Santos');
+  assert.equal(byClient[0].remainingCents, 600000);
+  assert.equal(byClient[0].openCount, 2);
+  assert.equal(byClient[0].overdueCount, 1);
+  assert.equal(byClient[0].earliestDueDate, '2026-12-10');
+  assert.equal(byClient[1].clientName, 'Juan Dela Cruz');
+  assert.equal(byClient[1].remainingCents, 0);
+
+  const createLines = buildReceivableCreateLines({
+    clientName: 'Maria Santos',
+    description: 'Website Design',
+    amountCents: 500000,
+    receivableAcc,
+    creditAcc: otherIncomeAcc,
+  });
+  assert.equal(validateJournalEntryLines(createLines, accounts, 'PHP').valid, true);
+
+  const payLines = buildReceivablePaymentLines({
+    clientName: 'Maria Santos',
+    description: 'Website Design',
+    paymentCents: 200000,
+    depositAcc: bankAcc,
+    receivableAcc,
+  });
+  assert.equal(validateJournalEntryLines(payLines, accounts, 'PHP').valid, true);
+
+  const entries: JournalEntry[] = [
+    {
+      id: 'je-ar-1',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1001',
+      date: '2026-12-01',
+      period: '2026-12',
+      memo: 'Receivable: Maria Santos',
+      reference: 'AR-1',
+      source: 'receivable',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 500000,
+      lines: createLines,
+    },
+    {
+      id: 'je-ar-pay-1',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1002',
+      date: '2026-12-06',
+      period: '2026-12',
+      memo: 'Payment from Maria Santos',
+      reference: 'PAY-1',
+      source: 'receivable',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 200000,
+      lines: payLines,
+    },
+  ];
+
+  // Cash collected from receivables counts as Operating Cash Flow, and 1200 equals remaining ₱3,000
+  const cf = computeCashFlowStatement(accounts, entries, '2026-12');
+  assert.equal(cf.operatingCents, 200000);
+  assert.equal(cf.investingCents, 0);
+  const tb = computeTrialBalance(accounts, entries, { upToPeriod: '2026-12' });
+  const row1200 = tb.rows.find((r) => r.code === '1200')!;
+  assert.equal(row1200.netBalanceCents, 300000);
+
+  // Backup and sync summary include receivables
+  const ws = createFreshWorkspace('user-a');
+  ws.receivables = items;
+  assert.equal(summarizeUnsyncedLocalData(ws).receivableCount, 3);
+  const backup = buildWorkspaceBackupPayload(ws);
+  const parsed = parseWorkspaceBackupJson(JSON.stringify(backup), 'user-b');
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.workspace.receivables?.length, 3);
+    assert.equal(parsed.workspace.receivables?.[0]?.ownerId, 'user-b');
+  }
+});
+
+test('extractReceivableActivity tracks loans (cash out), invoices, and payments received cleanly', () => {
+  const accounts = createCleanAccounts('test-user');
+  const cashAcc = accounts.find((a) => a.code === '1010')!;
+  const bankAcc = accounts.find((a) => a.code === '1020')!;
+  const receivableAcc = accounts.find((a) => a.code === '1200')!;
+  const incomeAcc = accounts.find((a) => a.code === '4020')!;
+
+  const loanLines = buildReceivableCreateLines({
+    clientName: 'Pedro Reyes',
+    description: 'Cash borrowed',
+    amountCents: 200000,
+    receivableAcc,
+    creditAcc: cashAcc,
+  });
+  const invoiceLines = buildReceivableCreateLines({
+    clientName: 'Ana Lim',
+    description: 'Design work',
+    amountCents: 300000,
+    receivableAcc,
+    creditAcc: incomeAcc,
+  });
+  const payLines = buildReceivablePaymentLines({
+    clientName: 'Pedro Reyes',
+    description: 'Cash borrowed',
+    paymentCents: 50000,
+    depositAcc: bankAcc,
+    receivableAcc,
+  });
+
+  const entries: JournalEntry[] = [
+    {
+      id: 'je-loan',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1001',
+      date: '2026-12-10',
+      period: '2026-12',
+      memo: 'Receivable: Pedro Reyes — Cash borrowed',
+      reference: 'AR-PEDRO REYES',
+      source: 'receivable',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 200000,
+      lines: loanLines,
+    },
+    {
+      id: 'je-inv',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1002',
+      date: '2026-12-11',
+      period: '2026-12',
+      memo: 'Receivable: Ana Lim — Design work',
+      reference: 'AR-ANA LIM',
+      source: 'receivable',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 300000,
+      lines: invoiceLines,
+    },
+    {
+      id: 'je-pay',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1003',
+      date: '2026-12-14',
+      period: '2026-12',
+      memo: 'Payment from Pedro Reyes: Cash borrowed — 1st installment',
+      reference: 'PAY-PEDRO REYES',
+      source: 'receivable',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 50000,
+      lines: payLines,
+    },
+    {
+      id: 'je-void',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-1004',
+      date: '2026-12-14',
+      period: '2026-12',
+      memo: 'Payment from Pedro Reyes: Voided mistake',
+      reference: 'PAY-PEDRO REYES',
+      source: 'receivable',
+      status: 'voided',
+      reconciled: false,
+      totalCents: 50000,
+      lines: payLines,
+    },
+  ];
+
+  // Lending cash does not count as income; only Ana Lim's invoice counts as revenue
+  const pnl = computeIncomeStatement(accounts, entries, '2026-12');
+  assert.equal(pnl.totalRevenueCents, 300000);
+
+  const activity = extractReceivableActivity(entries, accounts);
+  assert.equal(activity.length, 3);
+  assert.equal(activity[0].kind, 'payment');
+  assert.equal(activity[0].clientLabel, 'Pedro Reyes');
+  assert.equal(activity[0].counterAccountLabel, '1020 · Bank Checking');
+  assert.equal(activity[0].amountCents, 50000);
+
+  assert.equal(activity[1].kind, 'charge');
+  assert.equal(activity[1].clientLabel, 'Ana Lim');
+  assert.equal(activity[1].counterAccountLabel, '4020 · Other Income');
+
+  assert.equal(activity[2].kind, 'loan');
+  assert.equal(activity[2].clientLabel, 'Pedro Reyes');
+  assert.equal(activity[2].counterAccountLabel, '1010 · Cash on Hand');
+});
+
+

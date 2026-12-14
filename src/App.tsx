@@ -16,6 +16,7 @@ import {
   Plus,
   RotateCcw,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -38,6 +39,7 @@ import { ChartOfAccountsView } from './components/ChartOfAccountsView';
 import { LedgerView } from './components/LedgerView';
 import { NewEntryModal } from './components/NewEntryModal';
 import { OverviewView, type WorkspaceTab } from './components/OverviewView';
+import { ReceivablesView } from './components/ReceivablesView';
 import { ReconciliationView } from './components/ReconciliationView';
 import { StatementsView } from './components/StatementsView';
 import { useLedgerStore } from './state/useLedgerStore';
@@ -57,6 +59,7 @@ const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof LayoutDashboard
   { id: 'ledger', label: 'Transactions', icon: BookOpen },
   { id: 'accounts', label: 'Chart of Accounts', icon: ListTree },
   { id: 'assets', label: 'Assets & Inventory', icon: Package },
+  { id: 'receivables', label: 'Receivables', icon: Users },
   { id: 'budgets', label: 'Budgets', icon: PieChart },
   { id: 'reconciliation', label: 'Reconciliation', icon: CheckSquare },
   { id: 'statements', label: 'Reports', icon: FileSpreadsheet },
@@ -102,6 +105,10 @@ export default function App() {
     sellOrUseInventoryItem,
     deleteInventoryItem,
     syncInventoryToLedger,
+    addReceivable,
+    recordReceivablePayment,
+    deleteReceivable,
+    syncReceivablesToLedger,
     syncLocalDataToCloud,
     restoreWorkspaceBackup,
     loginWithGoogle,
@@ -332,7 +339,7 @@ export default function App() {
           ) : (
             <div className="space-y-1.5">
               <div className="text-[11px] text-[#8B949E]">
-                Delete all entries, budgets, assets, and stock?
+                Delete all entries, budgets, receivables, assets, and stock?
               </div>
               <div className="flex items-center gap-1.5">
                 <button
@@ -755,6 +762,21 @@ export default function App() {
               onSellOrUseInventoryItem={sellOrUseInventoryItem}
               onDeleteInventoryItem={deleteInventoryItem}
               onSyncInventoryToLedger={syncInventoryToLedger}
+            />
+          )}
+
+          {activeTab === 'receivables' && (
+            <ReceivablesView
+              currency={workspace.baseCurrency}
+              activePeriod={activePeriod}
+              accounts={workspace.accounts}
+              journalEntries={workspace.journalEntries}
+              trialBalance={trialBalance}
+              receivables={workspace.receivables ?? []}
+              onAddReceivable={addReceivable}
+              onRecordPayment={recordReceivablePayment}
+              onDeleteReceivable={deleteReceivable}
+              onSyncReceivablesToLedger={syncReceivablesToLedger}
             />
           )}
 

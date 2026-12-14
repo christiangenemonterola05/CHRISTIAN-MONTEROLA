@@ -78,7 +78,7 @@ service cloud.firestore {
         && data.memo is string && data.memo.size() >= 1 && data.memo.size() <= 240
         && data.reference is string && data.reference.size() <= 64
         && (!('receiptNote' in data) || (data.receiptNote is string && data.receiptNote.size() <= 300))
-        && data.source in ['manual', 'quick_expense', 'quick_income', 'payable_payment', 'asset_purchase', 'depreciation', 'inventory_adjust', 'reconciliation', 'closing', 'reversal']
+        && data.source in ['manual', 'quick_expense', 'quick_income', 'payable_payment', 'asset_purchase', 'depreciation', 'inventory_adjust', 'receivable', 'reconciliation', 'closing', 'reversal']
         && data.status in ['draft', 'posted', 'voided']
         && data.reconciled is bool
         && data.totalCents is int && data.totalCents > 0
@@ -196,6 +196,22 @@ service cloud.firestore {
         && data.notes is string && data.notes.size() <= 200
         && data.isActive is bool
         && data.lastLoggedPeriod is string && (data.lastLoggedPeriod == '' || (data.lastLoggedPeriod.size() == 7 && data.lastLoggedPeriod.matches('^[0-9]{4}-[0-9]{2}$')))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReceivable(data, userId) {
+      return data.keys().hasAll(['ownerId', 'clientName', 'description', 'issueDate', 'dueDate', 'amountCents', 'paidCents', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'clientName', 'description', 'issueDate', 'dueDate', 'amountCents', 'paidCents', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 100
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 160
+        && data.issueDate is string && data.issueDate.size() == 10 && data.issueDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.dueDate is string && (data.dueDate == '' || (data.dueDate.size() == 10 && data.dueDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))
+        && data.amountCents is int && data.amountCents > 0
+        && data.paidCents is int && data.paidCents >= 0 && data.paidCents <= data.amountCents
+        && data.status in ['unpaid', 'partial', 'paid']
+        && data.notes is string && data.notes.size() <= 200
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -384,6 +400,25 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'dueDay', 'amountCents', 'targetAccountId', 'paymentAccountId', 'notes', 'isActive', 'lastLoggedPeriod', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(billId) && isVerifiedOwner(userId);
+      }
+
+      match /receivables/{receivableId} {
+        allow get: if isValidId(userId) && isValidId(receivableId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(receivableId)
+          && isVerifiedOwner(userId)
+          && isValidReceivable(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && workspaceExists(userId);
+        allow update: if isValidId(userId) && isValidId(receivableId)
+          && isVerifiedOwner(userId)
+          && isValidReceivable(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['clientName', 'description', 'dueDate', 'paidCents', 'status', 'notes', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(receivableId) && isVerifiedOwner(userId);
       }
     }
   }

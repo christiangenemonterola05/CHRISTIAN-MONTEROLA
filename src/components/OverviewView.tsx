@@ -20,6 +20,7 @@ export type WorkspaceTab =
   | 'ledger'
   | 'accounts'
   | 'assets'
+  | 'receivables'
   | 'budgets'
   | 'reconciliation'
   | 'statements';

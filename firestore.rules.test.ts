@@ -16,7 +16,7 @@ test('firestore.rules uses rules_version 2 and default-deny catch-all', () => {
 
 test('every blueprint collection has a dedicated match block and validation helper', () => {
   const paths = Object.keys(blueprint.firestore);
-  assert.equal(paths.length, 10);
+  assert.equal(paths.length, 11);
   for (const collectionPath of paths) {
     const segment = collectionPath.split('/').slice(-2, -1)[0];
     assert.ok(rules.includes(`match /${segment}/`) || rules.includes(`match /users/{userId}`), `Missing match for ${collectionPath}`);
@@ -49,10 +49,11 @@ test('PHP currency is supported in both blueprint and firestore.rules', () => {
   assert.match(rules, /baseCurrency in \['PHP'/);
 });
 
-test('fixedAssets, inventoryItems, and recurringBills enforce strict owner scoping and validation helpers', () => {
+test('fixedAssets, inventoryItems, recurringBills, and receivables enforce strict owner scoping and validation helpers', () => {
   assert.match(rules, /match\s+\/fixedAssets\/\{assetId\}[\s\S]*?isValidFixedAsset/);
   assert.match(rules, /match\s+\/inventoryItems\/\{itemId\}[\s\S]*?isValidInventoryItem/);
   assert.match(rules, /match\s+\/recurringBills\/\{billId\}[\s\S]*?isValidRecurringBill/);
-  assert.match(rules, /data\.source in \['manual'.*'depreciation'/);
+  assert.match(rules, /match\s+\/receivables\/\{receivableId\}[\s\S]*?isValidReceivable/);
+  assert.match(rules, /data\.source in \['manual'.*'depreciation'.*'receivable'/);
 });
 
