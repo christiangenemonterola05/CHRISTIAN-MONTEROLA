@@ -1,6 +1,12 @@
-import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Sparkles, Upload } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { CheckCircle2, FileSpreadsheet, Sparkles, Upload } from 'lucide-react';
 import { formatMoney, formatPeriodLabel } from '../accounting/engine';
+import {
+  parseBankCsvSmart,
+  suggestCategoryForBankLine,
+  toCanonicalCsv,
+  type BankCsvColumnMapping,
+} from '../accounting/smartFeatures';
 import type {
   Account,
   CurrencyCode,
@@ -32,8 +38,11 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
 }) => {
   const cashAccounts = useMemo(() => accounts.filter((a) => a.isCash && a.isActive), [accounts]);
   const expenseAccounts = useMemo(() => accounts.filter((a) => a.type === 'expense' && a.isActive), [accounts]);
+  const revenueAccounts = useMemo(() => accounts.filter((a) => a.type === 'revenue' && a.isActive), [accounts]);
   const defaultFeeAccount =
     expenseAccounts.find((a) => a.code === '5060')?.id ?? expenseAccounts[0]?.id ?? '';
+  const defaultRevenueAccount =
+    revenueAccounts.find((a) => a.code === '4020')?.id ?? revenueAccounts[0]?.id ?? defaultFeeAccount;
 
   const [selectedOffsetMap, setSelectedOffsetMap] = useState<Record<string, string>>({});
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -42,12 +51,34 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   const [csvText, setCsvText] = useState(
     `${period}-09,SALARY DEPOSIT,25000.00\n${period}-09,MERALCO ELECTRIC BILL,-2450.00`,
   );
+  const [mappingOverride, setMappingOverride] = useState<Partial<BankCsvColumnMapping>>({});
+  const csvFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const smartCsv = useMemo(
+    () => parseBankCsvSmart(csvText, mappingOverride),
+    [csvText, mappingOverride],
+  );
 
   const periodItems = useMemo(
     () => items.filter((i) => i.period === period),
     [items, period],
   );
   const entryMap = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
+
+  const suggestionMap = useMemo(() => {
+    const map = new Map<string, { accountId: string; accountLabel: string; source: 'history' | 'keyword' }>();
+    for (const item of periodItems) {
+      if (item.matchStatus !== 'unmatched') continue;
+      const suggestion = suggestCategoryForBankLine(
+        item.description,
+        item.direction,
+        entries,
+        accounts,
+      );
+      if (suggestion) map.set(item.id, suggestion);
+    }
+    return map;
+  }, [periodItems, entries, accounts]);
 
   const stats = useMemo(() => {
     const matched = periodItems.filter((i) => i.matchStatus === 'matched' || i.matchStatus === 'adjusted');
@@ -76,7 +107,10 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   };
 
   const handlePostAdjustment = async (itemId: string) => {
-    const offsetId = selectedOffsetMap[itemId] || defaultFeeAccount;
+    const row = periodItems.find((i) => i.id === itemId);
+    const fallback = row?.direction === 'inflow' ? defaultRevenueAccount : defaultFeeAccount;
+    const offsetId =
+      selectedOffsetMap[itemId] || suggestionMap.get(itemId)?.accountId || fallback;
     const res = await onCreateAdjustment(itemId, offsetId);
     if (!res.ok) {
       setStatusNote(res.error ?? 'Could not save entry.');
@@ -85,15 +119,35 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     }
   };
 
+  const handleCsvFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setCsvText(text);
+      setMappingOverride({});
+      setShowImport(true);
+    } catch {
+      setStatusNote('Could not read the selected CSV file.');
+    }
+  };
+
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await onImportCsv(csvText, importBankId || cashAccounts[0]?.id || '');
+    if (smartCsv.items.length === 0) {
+      setStatusNote('No valid rows detected. Adjust the column mapping above and check the preview.');
+      return;
+    }
+    const canonical = toCanonicalCsv(smartCsv.items);
+    const res = await onImportCsv(canonical, importBankId || cashAccounts[0]?.id || '');
     if (!res.ok) {
       setStatusNote(res.error ?? 'Import failed.');
       return;
     }
-    setStatusNote(`Imported ${res.count ?? 0} bank statement line(s).`);
+    setStatusNote(`Imported ${res.count ?? smartCsv.items.length} bank statement line(s).`);
     setShowImport(false);
+    setMappingOverride({});
   };
 
   return (
@@ -166,32 +220,184 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
           className="bg-[#11161F] border border-[#242E3F] rounded-lg p-4 space-y-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-[#E6EDF3] font-display">
-              Import Bank CSV
-            </h2>
-            <select
-              aria-label="Select bank account"
-              value={importBankId}
-              onChange={(e) => setImportBankId(e.target.value)}
-              className="px-3 py-1.5 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
-            >
-              {cashAccounts.map((acc) => (
-                <option key={acc.id} value={acc.id}>
-                  {acc.code} · {acc.name}
-                </option>
-              ))}
-            </select>
+            <div className="flex items-center gap-2">
+              <FileSpreadsheet className="w-4 h-4 text-emerald-400 shrink-0" />
+              <h2 className="text-sm font-semibold text-[#E6EDF3] font-display">
+                Smart Bank CSV Mapper
+              </h2>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={csvFileInputRef}
+                type="file"
+                accept=".csv,text/csv,.txt"
+                onChange={handleCsvFileSelected}
+                className="hidden"
+                aria-label="Upload bank CSV file"
+              />
+              <button
+                type="button"
+                onClick={() => csvFileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#242E3F] rounded"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Upload CSV File
+              </button>
+              <select
+                aria-label="Select bank account"
+                value={importBankId}
+                onChange={(e) => setImportBankId(e.target.value)}
+                className="px-3 py-1.5 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+              >
+                {cashAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.code} · {acc.name}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
           <label htmlFor="csv-import-box" className="block text-xs text-[#8B949E]">
-            One line per row: Date (YYYY-MM-DD), Description, Amount (+ for money in, - for money out)
+            Paste any bank CSV (signed amount or split Debit/Credit columns, MM/DD/YYYY or YYYY-MM-DD — columns auto-detect).
           </label>
           <textarea
             id="csv-import-box"
             rows={4}
             value={csvText}
-            onChange={(e) => setCsvText(e.target.value)}
+            onChange={(e) => {
+              setCsvText(e.target.value);
+              setMappingOverride({});
+            }}
             className="w-full p-3 text-xs font-mono bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
           />
+
+          {smartCsv.headers.length > 0 && (
+            <div className="bg-[#0A0E14] border border-[#1E2736] rounded p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-emerald-400 font-medium">
+                  Detected {smartCsv.items.length} valid row{smartCsv.items.length === 1 ? '' : 's'}
+                  {smartCsv.skippedRows > 0 ? ` · ${smartCsv.skippedRows} skipped` : ''}
+                  {smartCsv.mapping.hasHeader ? ' · Header detected' : ''}
+                </span>
+                <span className="text-[#6E7681] font-mono">
+                  Delimiter: {smartCsv.delimiter === '\t' ? 'TAB' : smartCsv.delimiter === ';' ? ';' : ','}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+                <label className="space-y-1">
+                  <span className="text-[#8B949E]">Date Col</span>
+                  <select
+                    aria-label="CSV Date Column"
+                    value={smartCsv.mapping.dateCol}
+                    onChange={(e) =>
+                      setMappingOverride((p) => ({ ...p, dateCol: Number(e.target.value) }))
+                    }
+                    className="w-full px-2 py-1 bg-[#11161F] border border-[#242E3F] rounded text-[#E6EDF3]"
+                  >
+                    {smartCsv.headers.map((h, i) => (
+                      <option key={`d-${i}`} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[#8B949E]">Description Col</span>
+                  <select
+                    aria-label="CSV Description Column"
+                    value={smartCsv.mapping.descCol}
+                    onChange={(e) =>
+                      setMappingOverride((p) => ({ ...p, descCol: Number(e.target.value) }))
+                    }
+                    className="w-full px-2 py-1 bg-[#11161F] border border-[#242E3F] rounded text-[#E6EDF3]"
+                  >
+                    {smartCsv.headers.map((h, i) => (
+                      <option key={`desc-${i}`} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[#8B949E]">Amount Col</span>
+                  <select
+                    aria-label="CSV Amount Column"
+                    value={smartCsv.mapping.amountCol}
+                    onChange={(e) =>
+                      setMappingOverride((p) => ({ ...p, amountCol: Number(e.target.value) }))
+                    }
+                    className="w-full px-2 py-1 bg-[#11161F] border border-[#242E3F] rounded text-[#E6EDF3]"
+                  >
+                    <option value={-1}>None (Split DR/CR)</option>
+                    {smartCsv.headers.map((h, i) => (
+                      <option key={`a-${i}`} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[#8B949E]">Debit (Out) Col</span>
+                  <select
+                    aria-label="CSV Debit Column"
+                    value={smartCsv.mapping.debitCol}
+                    onChange={(e) =>
+                      setMappingOverride((p) => ({ ...p, debitCol: Number(e.target.value) }))
+                    }
+                    className="w-full px-2 py-1 bg-[#11161F] border border-[#242E3F] rounded text-[#E6EDF3]"
+                  >
+                    <option value={-1}>None</option>
+                    {smartCsv.headers.map((h, i) => (
+                      <option key={`dr-${i}`} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[#8B949E]">Credit (In) Col</span>
+                  <select
+                    aria-label="CSV Credit Column"
+                    value={smartCsv.mapping.creditCol}
+                    onChange={(e) =>
+                      setMappingOverride((p) => ({ ...p, creditCol: Number(e.target.value) }))
+                    }
+                    className="w-full px-2 py-1 bg-[#11161F] border border-[#242E3F] rounded text-[#E6EDF3]"
+                  >
+                    <option value={-1}>None</option>
+                    {smartCsv.headers.map((h, i) => (
+                      <option key={`cr-${i}`} value={i}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {smartCsv.items.length > 0 && (
+                <div className="pt-1 border-t border-[#1A2230] space-y-1 text-[11px] font-mono">
+                  {smartCsv.items.slice(0, 3).map((row, idx) => (
+                    <div key={idx} className="flex items-center justify-between gap-2 text-[#C9D1D9]">
+                      <span className="truncate">
+                        {row.date} · {row.description}
+                      </span>
+                      <span
+                        className={
+                          row.direction === 'inflow' ? 'text-emerald-400 shrink-0' : 'text-[#E6EDF3] shrink-0'
+                        }
+                      >
+                        {formatMoney(
+                          row.direction === 'inflow' ? row.amountCents : -row.amountCents,
+                          currency,
+                          true,
+                        )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex justify-end gap-2">
             <button
               type="button"
@@ -202,9 +408,10 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             </button>
             <button
               type="submit"
-              className="px-4 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded"
+              disabled={smartCsv.items.length === 0}
+              className="px-4 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded disabled:opacity-50"
             >
-              Import Lines
+              Import {smartCsv.items.length} Line{smartCsv.items.length === 1 ? '' : 's'}
             </button>
           </div>
         </form>
@@ -267,33 +474,45 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                             {matchedEntry.entryNumber} · {matchedEntry.memo}
                           </span>
                         ) : (
-                          <div className="flex flex-wrap items-center gap-2">
-                            <select
-                              aria-label={`Offset account for ${item.description}`}
-                              value={selectedOffsetMap[item.id] ?? defaultFeeAccount}
-                              onChange={(e) =>
-                                setSelectedOffsetMap((prev) => ({
-                                  ...prev,
-                                  [item.id]: e.target.value,
-                                }))
-                              }
-                              className="px-2 py-1 text-[11px] bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
-                            >
-                              {accounts
-                                .filter((a) => !a.isCash && a.isActive)
-                                .map((acc) => (
-                                  <option key={acc.id} value={acc.id}>
-                                    {acc.code} · {acc.name}
-                                  </option>
-                                ))}
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() => handlePostAdjustment(item.id)}
-                              className="px-2.5 py-1 text-[11px] font-medium text-emerald-300 bg-emerald-950/50 border border-emerald-800/60 hover:bg-emerald-900/50 rounded whitespace-nowrap shrink-0"
-                            >
-                              Record Entry for Item
-                            </button>
+                          <div className="space-y-1">
+                            {suggestionMap.get(item.id) && (
+                              <div className="text-[10px] font-mono text-emerald-400">
+                                Suggested ({suggestionMap.get(item.id)!.source === 'history' ? 'learned' : 'keyword'}):{' '}
+                                {suggestionMap.get(item.id)!.accountLabel}
+                              </div>
+                            )}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <select
+                                aria-label={`Offset account for ${item.description}`}
+                                value={
+                                  selectedOffsetMap[item.id] ??
+                                  suggestionMap.get(item.id)?.accountId ??
+                                  (item.direction === 'inflow' ? defaultRevenueAccount : defaultFeeAccount)
+                                }
+                                onChange={(e) =>
+                                  setSelectedOffsetMap((prev) => ({
+                                    ...prev,
+                                    [item.id]: e.target.value,
+                                  }))
+                                }
+                                className="px-2 py-1 text-[11px] bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
+                              >
+                                {accounts
+                                  .filter((a) => !a.isCash && a.isActive)
+                                  .map((acc) => (
+                                    <option key={acc.id} value={acc.id}>
+                                      {acc.code} · {acc.name}
+                                    </option>
+                                  ))}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => handlePostAdjustment(item.id)}
+                                className="px-2.5 py-1 text-[11px] font-medium text-emerald-300 bg-emerald-950/50 border border-emerald-800/60 hover:bg-emerald-900/50 rounded whitespace-nowrap shrink-0"
+                              >
+                                Record Entry for Item
+                              </button>
+                            </div>
                           </div>
                         )}
                       </td>

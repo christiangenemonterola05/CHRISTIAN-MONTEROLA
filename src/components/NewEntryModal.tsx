@@ -1,11 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { BookmarkPlus, Plus, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, BookmarkPlus, Camera, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import {
   formatMoney,
   getDefaultDateForPeriod,
   parseMoneyToCents,
   validateJournalEntryLines,
 } from '../accounting/engine';
+import {
+  findPossibleDuplicateEntries,
+  parseQuickEntryText,
+  suggestFromHistory,
+} from '../accounting/smartFeatures';
 import type {
   Account,
   CostCenter,
@@ -25,6 +30,7 @@ interface NewEntryModalProps {
   accounts: Account[];
   costCenters?: CostCenter[];
   entryTemplates?: EntryTemplate[];
+  entries?: JournalEntry[];
   recentAccountIds?: string[];
   currency: CurrencyCode;
   defaultPeriod: string;
@@ -76,6 +82,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   accounts,
   costCenters = [],
   entryTemplates = [],
+  entries = [],
   recentAccountIds = [],
   currency,
   defaultPeriod,
@@ -143,12 +150,23 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  // Smart features state (#6 receipt scanner, #7 quick natural-language entry)
+  const [quickText, setQuickText] = useState('');
+  const [smartNote, setSmartNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [aiParsing, setAiParsing] = useState(false);
+  const [scanningReceipt, setScanningReceipt] = useState(false);
+  const receiptInputRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
     setSavingTplOpen(false);
     setTplName('');
     setTplMessage(null);
+    setQuickText('');
+    setSmartNote(null);
+    setAiParsing(false);
+    setScanningReceipt(false);
     if (editingEntry) {
       setDate(editingEntry.date);
       setMemo(editingEntry.memo);
@@ -344,6 +362,200 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
 
   const validation = validateJournalEntryLines(builtLines, activeAccounts, currency);
 
+  const historySuggestion =
+    !isEditing && mode !== 'double_entry' && memo.trim().length >= 2
+      ? suggestFromHistory(memo, mode, entries, activeAccounts, activeCostCenters)
+      : null;
+
+  const showHistorySuggestion = Boolean(
+    historySuggestion &&
+      (historySuggestion.categoryAccountId !== categoryAccountId ||
+        historySuggestion.paymentAccountId !== paymentAccountId ||
+        (historySuggestion.costCenterId && historySuggestion.costCenterId !== costCenterId)),
+  );
+
+  const historyCategoryAcc = historySuggestion
+    ? activeAccounts.find((a) => a.id === historySuggestion.categoryAccountId)
+    : undefined;
+  const historyPaymentAcc = historySuggestion
+    ? activeAccounts.find((a) => a.id === historySuggestion.paymentAccountId)
+    : undefined;
+  const historyCostCenter = historySuggestion?.costCenterId
+    ? activeCostCenters.find((c) => c.id === historySuggestion.costCenterId)
+    : undefined;
+
+  const duplicateMatches = findPossibleDuplicateEntries({
+    date,
+    totalCents: validation.totalDebitCents,
+    memo,
+    entries,
+    excludeEntryId: editingEntry?.id,
+  });
+
+  const applyDraftFields = (draft: {
+    mode: EntryTemplateMode;
+    date?: string;
+    amountCents?: number;
+    memo?: string;
+    reference?: string;
+    categoryAccountId?: string;
+    paymentAccountId?: string;
+    costCenterId?: string;
+  }) => {
+    setMode(draft.mode);
+    if (draft.date) setDate(draft.date);
+    if (draft.memo) setMemo(draft.memo);
+    if (typeof draft.reference === 'string' && draft.reference) setReference(draft.reference);
+    if (draft.amountCents && draft.amountCents > 0) {
+      setAmountInput((draft.amountCents / 100).toFixed(2));
+    }
+    if (draft.categoryAccountId && activeAccounts.some((a) => a.id === draft.categoryAccountId)) {
+      setCategoryAccountId(draft.categoryAccountId);
+    }
+    if (draft.paymentAccountId && activeAccounts.some((a) => a.id === draft.paymentAccountId)) {
+      setPaymentAccountId(draft.paymentAccountId);
+    }
+    if (draft.costCenterId && activeCostCenters.some((c) => c.id === draft.costCenterId)) {
+      setCostCenterId(draft.costCenterId);
+    }
+    setErrorMsg(null);
+  };
+
+  const handleLocalQuickParse = () => {
+    const parsed = parseQuickEntryText({
+      text: quickText,
+      accounts: activeAccounts,
+      costCenters: activeCostCenters,
+      entries,
+      defaultDate: date || getDefaultDateForPeriod(defaultPeriod),
+    });
+    if (!parsed) {
+      setSmartNote({ ok: false, text: 'Type a short phrase first, e.g. "paid 1899 PLDT internet from GCash".' });
+      return;
+    }
+    applyDraftFields(parsed);
+    setSmartNote({
+      ok: true,
+      text: 'Draft filled locally — review the amount and accounts before saving.',
+    });
+  };
+
+  const handleAiQuickParse = async () => {
+    if (!quickText.trim()) {
+      setSmartNote({ ok: false, text: 'Type a short phrase first before using AI Parse.' });
+      return;
+    }
+    setAiParsing(true);
+    setSmartNote(null);
+    try {
+      const resp = await fetch('/api/ai/parse-entry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: quickText.trim(),
+          defaultDate: date || getDefaultDateForPeriod(defaultPeriod),
+          currency,
+          accounts: activeAccounts.map((a) => ({
+            id: a.id,
+            code: a.code,
+            name: a.name,
+            type: a.type,
+            isCash: a.isCash,
+          })),
+          costCenters: activeCostCenters.map((c) => ({ id: c.id, code: c.code, name: c.name })),
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setSmartNote({ ok: false, text: data.error || 'Could not parse entry with AI right now.' });
+        return;
+      }
+      applyDraftFields(data);
+      setSmartNote({
+        ok: true,
+        text: 'Filled with AI suggestion — please review carefully before saving.',
+      });
+    } catch {
+      setSmartNote({ ok: false, text: 'Could not reach the server. You can still use local Apply.' });
+    } finally {
+      setAiParsing(false);
+    }
+  };
+
+  const handleReceiptSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+    if (!allowedTypes.includes(file.type)) {
+      setSmartNote({ ok: false, text: 'Please select a JPEG, PNG, or WebP receipt image.' });
+      return;
+    }
+    if (file.size > 6 * 1024 * 1024) {
+      setSmartNote({ ok: false, text: 'Image is too large. Please pick a photo under 6 MB.' });
+      return;
+    }
+
+    setScanningReceipt(true);
+    setSmartNote(null);
+    try {
+      const base64Data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = typeof reader.result === 'string' ? reader.result : '';
+          resolve(result);
+        };
+        reader.onerror = () => reject(new Error('read_failed'));
+        reader.readAsDataURL(file);
+      });
+
+      const resp = await fetch('/api/ai/scan-receipt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mimeType: file.type,
+          imageBase64: base64Data,
+          defaultDate: date || getDefaultDateForPeriod(defaultPeriod),
+          currency,
+          accounts: activeAccounts.map((a) => ({
+            id: a.id,
+            code: a.code,
+            name: a.name,
+            type: a.type,
+            isCash: a.isCash,
+          })),
+          costCenters: activeCostCenters.map((c) => ({ id: c.id, code: c.code, name: c.name })),
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setSmartNote({ ok: false, text: data.error || 'Could not scan receipt right now.' });
+        return;
+      }
+
+      applyDraftFields({
+        mode: data.mode === 'quick_income' ? 'quick_income' : 'quick_expense',
+        date: data.date,
+        memo: data.memo || data.vendor,
+        reference: data.reference,
+        amountCents: data.amountCents,
+        categoryAccountId: data.suggestedAccountId,
+        paymentAccountId: data.suggestedPaymentAccountId,
+        costCenterId: data.suggestedCostCenterId,
+      });
+      setReceiptNote((prev) => prev || `Scanned: ${file.name}`);
+      setSmartNote({
+        ok: true,
+        text: 'Receipt scanned into a draft preview — verify amount, date, and accounts before saving.',
+      });
+    } catch {
+      setSmartNote({ ok: false, text: 'Could not scan receipt right now. Please check your connection.' });
+    } finally {
+      setScanningReceipt(false);
+    }
+  };
+
   const handleModeSwitch = (next: 'quick_expense' | 'quick_income' | 'payable_payment' | 'double_entry') => {
     setMode(next);
     setErrorMsg(null);
@@ -453,6 +665,70 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
         </div>
 
         <div className="px-5 pt-4 space-y-3">
+          {!isEditing && (
+            <div className="p-2.5 bg-[#0A0E14] border border-[#1E2736] rounded-md space-y-2">
+              <input
+                ref={receiptInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                capture="environment"
+                onChange={handleReceiptSelected}
+                className="hidden"
+                aria-label="Upload receipt photo"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  id="quick-nl-input"
+                  type="text"
+                  maxLength={300}
+                  value={quickText}
+                  onChange={(e) => setQuickText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleLocalQuickParse();
+                    }
+                  }}
+                  placeholder='Quick type: "paid 1899 PLDT internet from GCash"'
+                  className="flex-1 min-w-[200px] px-2.5 py-1.5 text-xs bg-[#11161F] border border-[#242E3F] rounded text-[#E6EDF3] placeholder:text-[#485263] focus:outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleLocalQuickParse}
+                  className="px-2.5 py-1.5 text-xs font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#2B374B] rounded whitespace-nowrap shrink-0"
+                >
+                  Apply
+                </button>
+                <button
+                  type="button"
+                  disabled={aiParsing}
+                  onClick={handleAiQuickParse}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-300 bg-emerald-950/40 hover:bg-emerald-900/50 border border-emerald-800/60 rounded whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  {aiParsing ? 'Parsing...' : 'AI Parse'}
+                </button>
+                <button
+                  type="button"
+                  disabled={scanningReceipt}
+                  onClick={() => receiptInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#E6EDF3] bg-[#18202C] hover:bg-[#222C3C] border border-[#2B374B] rounded whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Camera className="w-3.5 h-3.5 text-emerald-400" />
+                  {scanningReceipt ? 'Scanning...' : 'Scan Receipt'}
+                </button>
+              </div>
+              {smartNote && (
+                <div
+                  role={smartNote.ok ? 'status' : 'alert'}
+                  className={`text-[11px] ${smartNote.ok ? 'text-emerald-400' : 'text-amber-300'}`}
+                >
+                  {smartNote.text}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex p-1 bg-[#0A0E14] border border-[#1E2736] rounded-md gap-1">
               <button
@@ -630,6 +906,34 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
               />
             </div>
           </div>
+
+          {showHistorySuggestion && historySuggestion && historyCategoryAcc && (
+            <div className="px-3 py-2 bg-emerald-950/30 border border-emerald-800/50 rounded flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="text-[#C9D1D9] flex items-center gap-1.5 min-w-0">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">
+                  Learned match: <span className="font-mono text-emerald-300">{historyCategoryAcc.code} · {historyCategoryAcc.name}</span>
+                  {historyPaymentAcc ? ` via ${historyPaymentAcc.name}` : ''}
+                  {historyCostCenter ? ` · ${historyCostCenter.code}` : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCategoryAccountId(historySuggestion.categoryAccountId);
+                  if (historySuggestion.paymentAccountId) {
+                    setPaymentAccountId(historySuggestion.paymentAccountId);
+                  }
+                  if (historySuggestion.costCenterId) {
+                    setCostCenterId(historySuggestion.costCenterId);
+                  }
+                }}
+                className="px-2.5 py-1 text-[11px] font-medium text-emerald-200 bg-emerald-900/50 hover:bg-emerald-800/60 border border-emerald-700/60 rounded whitespace-nowrap shrink-0"
+              >
+                Use Match
+              </button>
+            </div>
+          )}
 
           {mode !== 'double_entry' ? (
             <div className="space-y-4">
@@ -877,6 +1181,23 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
               </select>
             </div>
           </div>
+
+          {duplicateMatches.length > 0 && (
+            <div
+              role="status"
+              className="px-3 py-2.5 text-xs text-amber-200 bg-amber-950/40 border border-amber-700/60 rounded flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-medium text-amber-300">
+                  Possible duplicate entry
+                </div>
+                <div className="text-[11px] text-amber-200/90 font-mono">
+                  {duplicateMatches[0].entry.entryNumber} · {duplicateMatches[0].entry.date} · {formatMoney(duplicateMatches[0].entry.totalCents, currency)} — {duplicateMatches[0].entry.memo} ({duplicateMatches[0].reason})
+                </div>
+              </div>
+            </div>
+          )}
 
           {errorMsg && (
             <div

@@ -849,6 +849,9 @@ export default function App() {
               realTimeCashOutflowCents={realTimeCashOutflowCents}
               entries={workspace.journalEntries}
               reconciliationItems={workspace.reconciliationItems}
+              receivables={workspace.receivables ?? []}
+              payables={workspace.payables ?? []}
+              recurringBills={workspace.recurringBills ?? []}
               onNavigate={handleNavigate}
               onSelectPeriod={setActivePeriod}
               onOpenNewEntry={() => setNewEntryOpen(true)}
@@ -1025,6 +1028,7 @@ export default function App() {
         accounts={workspace.accounts}
         costCenters={workspace.costCenters ?? []}
         entryTemplates={workspace.entryTemplates ?? []}
+        entries={workspace.journalEntries}
         recentAccountIds={recentAccountIds}
         currency={workspace.baseCurrency}
         defaultPeriod={activePeriod}

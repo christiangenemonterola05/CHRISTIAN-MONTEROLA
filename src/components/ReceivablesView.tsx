@@ -2,7 +2,9 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Banknote,
+  Check,
   CheckCircle2,
+  Copy,
   History,
   Plus,
   RefreshCw,
@@ -21,6 +23,7 @@ import {
   isReceivableOverdue,
   parseMoneyToCents,
 } from '../accounting/engine';
+import { buildOverdueReminderMessage } from '../accounting/smartFeatures';
 import type {
   Account,
   ContactItem,
@@ -235,6 +238,28 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   const [paymentNote, setPaymentNote] = useState('');
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [paymentSaving, setPaymentSaving] = useState(false);
+  const [copiedReminderKey, setCopiedReminderKey] = useState<string | null>(null);
+
+  const handleCopyReminder = async (
+    key: string,
+    params: { clientName: string; description: string; balanceCents: number; dueDate: string },
+  ) => {
+    const message = buildOverdueReminderMessage({
+      ...params,
+      currency,
+      todayDate: realTodayStr,
+    });
+    try {
+      await navigator.clipboard.writeText(message);
+      setCopiedReminderKey(key);
+      setFeedback({ ok: true, text: `Reminder copied for ${params.clientName}. Ready to paste in Messenger, Viber, SMS, or email.` });
+      window.setTimeout(() => {
+        setCopiedReminderKey((prev) => (prev === key ? null : prev));
+      }, 2500);
+    } catch {
+      setFeedback({ ok: true, text: message });
+    }
+  };
 
   const openReceivables = useMemo(
     () =>
@@ -839,6 +864,36 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                           </td>
                           <td className="py-2.5 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
+                              {client.overdueCount > 0 && client.remainingCents > 0 && (
+                                <button
+                                  type="button"
+                                  aria-label={`Copy reminder for ${client.clientName}`}
+                                  onClick={() =>
+                                    handleCopyReminder(`client-${client.clientKey}`, {
+                                      clientName: client.clientName,
+                                      description:
+                                        client.openCount === 1
+                                          ? 'your open balance'
+                                          : `${client.openCount} open items`,
+                                      balanceCents: client.remainingCents,
+                                      dueDate: client.earliestDueDate,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-amber-300 border border-amber-800/60 bg-amber-950/30 hover:bg-amber-900/40 rounded transition-colors"
+                                >
+                                  {copiedReminderKey === `client-${client.clientKey}` ? (
+                                    <>
+                                      <Check className="w-3 h-3" />
+                                      Copied!
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3 h-3" />
+                                      Remind
+                                    </>
+                                  )}
+                                </button>
+                              )}
                               {client.remainingCents > 0 && (
                                 <button
                                   type="button"
@@ -1052,6 +1107,33 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                                     className="px-2 py-1 text-[11px] text-[#8B949E] hover:text-[#E6EDF3] border border-[#242E3F] rounded transition-colors"
                                   >
                                     History
+                                  </button>
+                                )}
+                                {overdue && remaining > 0 && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Copy overdue reminder for ${item.clientName} - ${item.description}`}
+                                    onClick={() =>
+                                      handleCopyReminder(`item-${item.id}`, {
+                                        clientName: item.clientName,
+                                        description: item.description,
+                                        balanceCents: remaining,
+                                        dueDate: item.dueDate,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-amber-300 border border-amber-800/60 bg-amber-950/30 hover:bg-amber-900/40 rounded transition-colors"
+                                  >
+                                    {copiedReminderKey === `item-${item.id}` ? (
+                                      <>
+                                        <Check className="w-3 h-3" />
+                                        Copied!
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="w-3 h-3" />
+                                        Copy Reminder
+                                      </>
+                                    )}
                                   </button>
                                 )}
                                 {remaining > 0 && (
