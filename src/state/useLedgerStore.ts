@@ -39,6 +39,7 @@ import {
   shiftPeriod,
   validateJournalEntryLines,
 } from '../accounting/engine';
+import { computeFifoPaymentAllocation } from '../accounting/receivableMonthly';
 import { createCleanAccounts, createFreshWorkspace } from '../accounting/seedData';
 import {
   findMissingCoreAccounts,
@@ -4130,6 +4131,204 @@ export function useLedgerStore() {
     [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
   );
 
+  const recordSplitReceivablePayment = useCallback(
+    async (input: {
+      clientKey: string;
+      date: string;
+      totalPaymentCents: number;
+      depositAccountId: string;
+      note?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const receivables = current.receivables ?? [];
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+        return { ok: false, error: 'Please select a valid payment date (YYYY-MM-DD).' };
+      }
+      const period = input.date.slice(0, 7);
+      if (isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Pick an open date.` };
+      }
+      if (!Number.isInteger(input.totalPaymentCents) || input.totalPaymentCents <= 0) {
+        return { ok: false, error: 'Payment amount must be greater than zero.' };
+      }
+
+      const plan = computeFifoPaymentAllocation(
+        receivables,
+        input.clientKey,
+        input.totalPaymentCents,
+      );
+      if (plan.openItemCount === 0 || plan.allocations.length === 0) {
+        return { ok: false, error: 'No open receivables found for this person.' };
+      }
+      if (plan.unappliedCents > 0) {
+        return {
+          ok: false,
+          error: `Payment cannot exceed the total open balance (${formatMoney(plan.totalOpenCents, current.baseCurrency)}).`,
+        };
+      }
+      if (plan.allocations.length > 100) {
+        return {
+          ok: false,
+          error: 'Too many open records to split in one payment (max 100). Pay individual rows instead.',
+        };
+      }
+
+      const depositAcc =
+        current.accounts.find((a) => a.id === input.depositAccountId) ??
+        current.accounts.find((a) => a.isCash);
+      const receivableAcc =
+        current.accounts.find((a) => a.code === '1200') ??
+        current.accounts.find((a) => a.type === 'asset' && !a.isCash);
+      if (!depositAcc || !receivableAcc) {
+        return { ok: false, error: 'Required cash/bank or Money Owed to You (1200) account is missing.' };
+      }
+      if (depositAcc.id === receivableAcc.id) {
+        return { ok: false, error: 'Deposit account must be a cash or bank account.' };
+      }
+
+      const cleanNote = input.note?.trim() ?? '';
+      const baseSeq = current.journalEntries.length + 1001;
+      const year = period.slice(0, 4);
+      const timestampSlug = Date.now().toString(36);
+
+      const receivableUpdates = new Map<
+        string,
+        { paidCents: number; status: ReceivableItem['status']; notes: string }
+      >();
+      const newEntries: JournalEntry[] = [];
+
+      for (let idx = 0; idx < plan.allocations.length; idx += 1) {
+        const alloc = plan.allocations[idx];
+        const target = receivables.find((r) => r.id === alloc.receivableId);
+        if (!target) continue;
+
+        const lines = buildReceivablePaymentLines({
+          clientName: alloc.clientName,
+          description: alloc.description,
+          paymentCents: alloc.appliedCents,
+          depositAcc,
+          receivableAcc,
+        });
+        const check = validateJournalEntryLines(lines, current.accounts, current.baseCurrency);
+        if (!check.valid) {
+          return { ok: false, error: check.error ?? 'Could not build balanced split payment entry.' };
+        }
+
+        const splitTag = `Auto-split ${formatMoney(alloc.appliedCents, current.baseCurrency)} on ${input.date}`;
+        const noteSuffix = cleanNote ? `${cleanNote} (${splitTag})` : splitTag;
+        const nextNotes = [target.notes, noteSuffix].filter(Boolean).join(' · ').slice(0, 200);
+
+        receivableUpdates.set(alloc.receivableId, {
+          paidCents: alloc.nextPaidCents,
+          status: alloc.nextStatus,
+          notes: nextNotes,
+        });
+
+        const memo = (
+          cleanNote
+            ? `Payment from ${alloc.clientName}: ${alloc.description} — ${cleanNote} (auto-split)`
+            : `Payment from ${alloc.clientName}: ${alloc.description} (auto-split)`
+        ).slice(0, 240);
+
+        newEntries.push({
+          id: `je-ar-pay-${alloc.receivableId}--${timestampSlug}-${idx.toString(36)}-${Math.random().toString(36).slice(2, 4)}`,
+          ownerId,
+          entryNumber: `JE-${year}-${baseSeq + idx}`,
+          date: input.date,
+          period,
+          memo,
+          reference: `PAY-${alloc.clientName}`.slice(0, 64).toUpperCase(),
+          receiptNote: '',
+          source: 'receivable',
+          status: 'posted',
+          reconciled: false,
+          totalCents: alloc.appliedCents,
+          lines,
+        });
+      }
+
+      const paidMonthsCount = plan.allocations.filter((a) => a.nextStatus === 'paid').length;
+      const summaryText = `Auto-split ${formatMoney(plan.appliedCents, current.baseCurrency)} from "${plan.clientName}" across ${plan.allocations.length} ${plan.allocations.length === 1 ? 'record' : 'records'} (oldest first).`;
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'COLLECT_RECEIVABLE_SPLIT',
+        'Receivable',
+        plan.allocations[0].receivableId,
+        summaryText,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/receivables`;
+        try {
+          const batch = writeBatch(db);
+          for (const [receivableId, upd] of receivableUpdates.entries()) {
+            batch.update(doc(db, 'users', user.uid, 'receivables', receivableId), {
+              paidCents: upd.paidCents,
+              status: upd.status,
+              notes: upd.notes,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          for (const entry of newEntries) {
+            batch.set(doc(db, 'users', user.uid, 'journalEntries', entry.id), {
+              ownerId: user.uid,
+              entryNumber: entry.entryNumber,
+              date: entry.date,
+              period: entry.period,
+              memo: entry.memo,
+              reference: entry.reference,
+              receiptNote: '',
+              source: entry.source,
+              status: entry.status,
+              reconciled: entry.reconciled,
+              totalCents: entry.totalCents,
+              lines: entry.lines,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          receivables: (prev.receivables ?? []).map((r) => {
+            const upd = receivableUpdates.get(r.id);
+            return upd
+              ? { ...r, paidCents: upd.paidCents, status: upd.status, notes: upd.notes }
+              : r;
+          }),
+          journalEntries: [...newEntries.reverse(), ...prev.journalEntries],
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      const detail =
+        paidMonthsCount > 0
+          ? `${paidMonthsCount} ${paidMonthsCount === 1 ? 'record' : 'records'} cleared in full`
+          : 'partial payment applied';
+      return {
+        ok: true,
+        message: `Split ${formatMoney(plan.appliedCents, current.baseCurrency)} from "${plan.clientName}" across ${plan.allocations.length} ${plan.allocations.length === 1 ? 'record' : 'records'} (${detail}).`,
+      };
+    },
+    [user, ownerId, isPeriodClosed, makeNextAuditLog, commitLocal],
+  );
+
   const deleteReceivable = useCallback(
     async (receivableId: string): Promise<void> => {
       const current = workspaceRef.current;
@@ -5257,6 +5456,7 @@ export function useLedgerStore() {
     syncInventoryToLedger,
     addReceivable,
     recordReceivablePayment,
+    recordSplitReceivablePayment,
     deleteReceivable,
     syncReceivablesToLedger,
     restoreVoidedReceivablePayments,

@@ -115,6 +115,7 @@ export default function App() {
     syncInventoryToLedger,
     addReceivable,
     recordReceivablePayment,
+    recordSplitReceivablePayment,
     deleteReceivable,
     syncReceivablesToLedger,
     restoreVoidedReceivablePayments,
@@ -925,6 +926,7 @@ export default function App() {
               contacts={workspace.contacts ?? []}
               onAddReceivable={addReceivable}
               onRecordPayment={recordReceivablePayment}
+              onRecordSplitPayment={recordSplitReceivablePayment}
               onDeleteReceivable={deleteReceivable}
               onSyncReceivablesToLedger={syncReceivablesToLedger}
               onRestoreVoidedPayments={restoreVoidedReceivablePayments}

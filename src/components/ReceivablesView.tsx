@@ -23,7 +23,14 @@ import {
   isReceivableOverdue,
   parseMoneyToCents,
 } from '../accounting/engine';
+import {
+  computeFifoPaymentAllocation,
+  computeMonthlyReceivableDeficits,
+  formatMonthLabel,
+  getReceivableMonthKey,
+} from '../accounting/receivableMonthly';
 import { buildOverdueReminderMessage } from '../accounting/smartFeatures';
+import { MonthlyDeficitsSection } from './MonthlyDeficitsSection';
 import type {
   Account,
   ContactItem,
@@ -60,6 +67,13 @@ interface ReceivablesViewProps {
     depositAccountId: string;
     note?: string;
   }) => Promise<StoreActionResult>;
+  onRecordSplitPayment?: (input: {
+    clientKey: string;
+    date: string;
+    totalPaymentCents: number;
+    depositAccountId: string;
+    note?: string;
+  }) => Promise<StoreActionResult>;
   onDeleteReceivable: (receivableId: string) => Promise<void>;
   onSyncReceivablesToLedger: (
     date: string,
@@ -83,6 +97,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   contacts = [],
   onAddReceivable,
   onRecordPayment,
+  onRecordSplitPayment,
   onDeleteReceivable,
   onSyncReceivablesToLedger,
   onRestoreVoidedPayments,
@@ -224,14 +239,18 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   };
 
   // Sub-tabs & Filters
-  const [recordsTab, setRecordsTab] = useState<'balances' | 'history'>('balances');
+  const [recordsTab, setRecordsTab] = useState<'balances' | 'monthly' | 'history'>('balances');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [historyKindFilter, setHistoryKindFilter] = useState<HistoryKindFilter>('all');
   const [selectedClientKey, setSelectedClientKey] = useState<string | null>(null);
+  const [selectedMonthKey, setSelectedMonthKey] = useState<string | null>(null);
+  const [onlyDeficitMonths, setOnlyDeficitMonths] = useState(false);
 
   // Payment modal state
   const [paymentTarget, setPaymentTarget] = useState<ReceivableItem | null>(null);
+  const [paymentMode, setPaymentMode] = useState<'split' | 'single'>('single');
+  const [splitClientKey, setSplitClientKey] = useState('');
   const [paymentDate, setPaymentDate] = useState(todayStr);
   const [paymentAmountInput, setPaymentAmountInput] = useState('');
   const [paymentDepositId, setPaymentDepositId] = useState(cashAccounts[0]?.id ?? '');
@@ -269,6 +288,35 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
     [receivables],
   );
 
+  const openClients = useMemo(
+    () => clientBalances.filter((c) => c.remainingCents > 0),
+    [clientBalances],
+  );
+
+  const monthlyDeficitRows = useMemo(
+    () =>
+      computeMonthlyReceivableDeficits(receivables, {
+        clientKey: selectedClientKey,
+        asOfDate: realTodayStr,
+        onlyWithDeficit: onlyDeficitMonths,
+      }),
+    [receivables, selectedClientKey, realTodayStr, onlyDeficitMonths],
+  );
+
+  const filteredMonthlyRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return monthlyDeficitRows;
+    return monthlyDeficitRows.filter((row) =>
+      `${row.clientName} ${row.monthLabel} ${row.monthKey}`.toLowerCase().includes(q),
+    );
+  }, [monthlyDeficitRows, searchQuery]);
+
+  const splitPreviewPlan = useMemo(() => {
+    if (!paymentTarget || paymentMode !== 'split' || !splitClientKey) return null;
+    const enteredCents = parseMoneyToCents(paymentAmountInput);
+    return computeFifoPaymentAllocation(receivables, splitClientKey, enteredCents);
+  }, [paymentTarget, paymentMode, splitClientKey, paymentAmountInput, receivables]);
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return receivables.filter((item) => {
@@ -276,6 +324,9 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
       const overdue = isReceivableOverdue(item, realTodayStr);
 
       if (selectedClientKey && item.clientName.trim().toLowerCase() !== selectedClientKey) {
+        return false;
+      }
+      if (selectedMonthKey && getReceivableMonthKey(item) !== selectedMonthKey) {
         return false;
       }
       if (statusFilter === 'open' && remaining <= 0) return false;
@@ -288,7 +339,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
       }
       return true;
     });
-  }, [receivables, selectedClientKey, statusFilter, searchQuery, realTodayStr]);
+  }, [receivables, selectedClientKey, selectedMonthKey, statusFilter, searchQuery, realTodayStr]);
 
   const filteredActivity = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -347,9 +398,12 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
     });
   };
 
-  const openPaymentModal = (item: ReceivableItem) => {
+  const openPaymentModal = (item: ReceivableItem, preferredMode: 'single' | 'split' = 'single') => {
     const remaining = Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0));
+    const clientKey = item.clientName.trim().toLowerCase();
     setPaymentTarget(item);
+    setPaymentMode(onRecordSplitPayment ? preferredMode : 'single');
+    setSplitClientKey(clientKey);
     setPaymentDate(todayStr);
     setPaymentAmountInput((remaining / 100).toFixed(2));
     setPaymentDepositId(cashAccounts[0]?.id ?? '');
@@ -357,14 +411,38 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
     setPaymentError(null);
   };
 
-  const openQuickPaymentForClient = (clientKey?: string | null) => {
-    const match = clientKey
-      ? openReceivables.find((item) => item.clientName.trim().toLowerCase() === clientKey)
-      : undefined;
-    const target = match ?? openReceivables[0];
-    if (target) {
-      openPaymentModal(target);
-    }
+  const openQuickPaymentForClient = (clientKey?: string | null, suggestedCents?: number) => {
+    const normalizedKey = clientKey ? clientKey.trim().toLowerCase() : null;
+    const clientOpenItems = normalizedKey
+      ? openReceivables.filter((item) => item.clientName.trim().toLowerCase() === normalizedKey)
+      : [];
+    const target = clientOpenItems[0] ?? openReceivables[0];
+    if (!target) return;
+
+    const targetClientKey = target.clientName.trim().toLowerCase();
+    const targetClientOpenItems = openReceivables.filter(
+      (item) => item.clientName.trim().toLowerCase() === targetClientKey,
+    );
+    const totalClientOpenCents = targetClientOpenItems.reduce(
+      (sum, item) => sum + Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0)),
+      0,
+    );
+    const shouldDefaultSplit = Boolean(onRecordSplitPayment) && targetClientOpenItems.length > 1;
+    const defaultCents =
+      suggestedCents && suggestedCents > 0
+        ? Math.min(suggestedCents, totalClientOpenCents)
+        : shouldDefaultSplit
+        ? totalClientOpenCents
+        : Math.max(0, (target.amountCents ?? 0) - (target.paidCents ?? 0));
+
+    setPaymentTarget(target);
+    setPaymentMode(shouldDefaultSplit ? 'split' : 'single');
+    setSplitClientKey(targetClientKey);
+    setPaymentDate(todayStr);
+    setPaymentAmountInput((defaultCents / 100).toFixed(2));
+    setPaymentDepositId(cashAccounts[0]?.id ?? '');
+    setPaymentNote('');
+    setPaymentError(null);
   };
 
   const handlePaymentSubmit = async (e: React.FormEvent) => {
@@ -378,6 +456,23 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
     }
     setPaymentSaving(true);
     try {
+      if (paymentMode === 'split' && onRecordSplitPayment) {
+        const res = await onRecordSplitPayment({
+          clientKey: splitClientKey,
+          date: paymentDate,
+          totalPaymentCents: paymentCents,
+          depositAccountId: paymentDepositId || cashAccounts[0]?.id || '',
+          note: paymentNote,
+        });
+        if (!res.ok) {
+          setPaymentError(res.error ?? 'Could not record split payment.');
+          return;
+        }
+        setPaymentTarget(null);
+        setFeedback({ ok: true, text: res.message ?? 'Payment split and books updated.' });
+        return;
+      }
+
       const res = await onRecordPayment({
         receivableId: paymentTarget.id,
         date: paymentDate,
@@ -798,10 +893,13 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                   Balance by Person / Client
                 </h3>
               </div>
-              {selectedClientKey && (
+              {(selectedClientKey || selectedMonthKey) && (
                 <button
                   type="button"
-                  onClick={() => setSelectedClientKey(null)}
+                  onClick={() => {
+                    setSelectedClientKey(null);
+                    setSelectedMonthKey(null);
+                  }}
                   className="text-xs text-emerald-400 hover:text-emerald-300"
                 >
                   Show All People
@@ -842,7 +940,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                                 <span className="text-amber-400"> · {client.overdueCount} overdue</span>
                               )}
                               {client.earliestDueDate && (
-                                <span> · Due {client.earliestDueDate}</span>
+                                <span className="whitespace-nowrap"> · Due {client.earliestDueDate}</span>
                               )}
                             </div>
                           </td>
@@ -907,9 +1005,10 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                               )}
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setSelectedClientKey(isSelected ? null : client.clientKey)
-                                }
+                                onClick={() => {
+                                  setSelectedMonthKey(null);
+                                  setSelectedClientKey(isSelected ? null : client.clientKey);
+                                }}
                                 className={`px-2.5 py-1 text-[11px] border rounded transition-colors ${
                                   isSelected
                                     ? 'text-emerald-300 border-emerald-700 bg-emerald-950/40'
@@ -932,29 +1031,40 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
           {/* Receivables Records OR Payment & Loan History */}
           <div className="bg-[#11161F] border border-[#1E2736] rounded-lg p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2736] pb-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setRecordsTab('balances')}
-                  className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors ${
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
                     recordsTab === 'balances'
                       ? 'bg-[#161F2D] border-[#2C3A52] text-emerald-400'
                       : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
                   }`}
                 >
-                  Receivable Records ({filteredItems.length})
+                  Records ({filteredItems.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRecordsTab('monthly')}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                    recordsTab === 'monthly'
+                      ? 'bg-[#161F2D] border-[#2C3A52] text-emerald-400'
+                      : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
+                  }`}
+                >
+                  Monthly Deficits ({filteredMonthlyRows.length})
                 </button>
                 <button
                   type="button"
                   onClick={() => setRecordsTab('history')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border transition-colors ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
                     recordsTab === 'history'
                       ? 'bg-[#161F2D] border-[#2C3A52] text-emerald-400'
                       : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
                   }`}
                 >
                   <History className="w-3.5 h-3.5" />
-                  Payment &amp; Loan History ({filteredActivity.length})
+                  History ({filteredActivity.length})
                 </button>
               </div>
 
@@ -966,8 +1076,8 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                     aria-label="Search receivables"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search person or item..."
-                    className="pl-8 pr-3 py-1.5 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500 w-48"
+                    placeholder="Search..."
+                    className="pl-8 pr-3 py-1.5 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500 w-40"
                   />
                 </div>
 
@@ -983,7 +1093,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                     <option value="overdue">Overdue</option>
                     <option value="paid">Paid</option>
                   </select>
-                ) : (
+                ) : recordsTab === 'history' ? (
                   <select
                     aria-label="Filter payment and loan activity"
                     value={historyKindFilter}
@@ -995,19 +1105,30 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                     <option value="loan">Money Lent</option>
                     <option value="charge">Invoices / Added</option>
                   </select>
-                )}
+                ) : null}
               </div>
             </div>
 
-            {selectedClientDisplayName && (
+            {(selectedClientDisplayName || selectedMonthKey) && (
               <div className="text-xs text-[#8B949E] flex items-center justify-between gap-2">
                 <span>
                   Filtered to{' '}
-                  <span className="text-[#E6EDF3] font-medium">{selectedClientDisplayName}</span>
+                  {selectedClientDisplayName && (
+                    <span className="text-[#E6EDF3] font-medium">{selectedClientDisplayName}</span>
+                  )}
+                  {selectedClientDisplayName && selectedMonthKey && ' · '}
+                  {selectedMonthKey && (
+                    <span className="text-[#E6EDF3] font-mono">
+                      {formatMonthLabel(selectedMonthKey)}
+                    </span>
+                  )}
                 </span>
                 <button
                   type="button"
-                  onClick={() => setSelectedClientKey(null)}
+                  onClick={() => {
+                    setSelectedClientKey(null);
+                    setSelectedMonthKey(null);
+                  }}
                   className="text-emerald-400 hover:text-emerald-300"
                 >
                   Clear filter
@@ -1015,7 +1136,25 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
               </div>
             )}
 
-            {recordsTab === 'balances' ? (
+            {recordsTab === 'monthly' ? (
+              <MonthlyDeficitsSection
+                rows={filteredMonthlyRows}
+                currency={currency}
+                showClientColumn={!selectedClientKey}
+                onlyDeficits={onlyDeficitMonths}
+                onToggleOnlyDeficits={setOnlyDeficitMonths}
+                copiedReminderKey={copiedReminderKey}
+                onCopyReminder={handleCopyReminder}
+                onPayClient={(clientKey, suggestedCents) =>
+                  openQuickPaymentForClient(clientKey, suggestedCents)
+                }
+                onViewMonthRecords={(clientKey, monthKey) => {
+                  setSelectedClientKey(clientKey);
+                  setSelectedMonthKey(monthKey);
+                  setRecordsTab('balances');
+                }}
+              />
+            ) : recordsTab === 'balances' ? (
               filteredItems.length === 0 ? (
                 <div className="py-8 text-center text-xs text-[#6E7681]">
                   {receivables.length === 0
@@ -1257,48 +1396,191 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
             </div>
 
             <form onSubmit={handlePaymentSubmit} className="p-5 space-y-4">
-              {openReceivables.length > 1 && (
-                <div>
-                  <label htmlFor="pay-target" className="block text-xs text-[#8B949E] mb-1">
-                    Applying Payment To
-                  </label>
-                  <select
-                    id="pay-target"
-                    value={paymentTarget.id}
-                    onChange={(e) => {
-                      const next = openReceivables.find((r) => r.id === e.target.value);
-                      if (next) {
-                        const rem = Math.max(0, (next.amountCents ?? 0) - (next.paidCents ?? 0));
-                        setPaymentTarget(next);
-                        setPaymentAmountInput((rem / 100).toFixed(2));
-                      }
+              {onRecordSplitPayment && (
+                <div className="grid grid-cols-2 gap-1.5 bg-[#0A0E14] border border-[#1E2736] rounded p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextKey = splitClientKey || paymentTarget.clientName.trim().toLowerCase();
+                      setPaymentMode('split');
+                      setSplitClientKey(nextKey);
+                      setPaymentError(null);
                     }}
-                    className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                    className={`px-2.5 py-1.5 text-[11px] font-medium rounded transition-colors ${
+                      paymentMode === 'split'
+                        ? 'bg-[#161F2D] text-emerald-400 border border-[#2C3A52]'
+                        : 'text-[#8B949E] hover:text-[#E6EDF3] border border-transparent'
+                    }`}
                   >
-                    {openReceivables.map((item) => {
-                      const rem = Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0));
-                      return (
-                        <option key={item.id} value={item.id}>
-                          {item.clientName} — {item.description} ({formatMoney(rem, currency)} left)
-                        </option>
-                      );
-                    })}
-                  </select>
+                    Auto-Split (Oldest First)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rem = Math.max(0, (paymentTarget.amountCents ?? 0) - (paymentTarget.paidCents ?? 0));
+                      setPaymentMode('single');
+                      setPaymentAmountInput((rem / 100).toFixed(2));
+                      setPaymentError(null);
+                    }}
+                    className={`px-2.5 py-1.5 text-[11px] font-medium rounded transition-colors ${
+                      paymentMode === 'single'
+                        ? 'bg-[#161F2D] text-emerald-400 border border-[#2C3A52]'
+                        : 'text-[#8B949E] hover:text-[#E6EDF3] border border-transparent'
+                    }`}
+                  >
+                    Single Item
+                  </button>
                 </div>
               )}
 
-              <div className="bg-[#0A0E14] border border-[#1E2736] rounded p-3 text-xs space-y-1">
-                <div className="text-[#E6EDF3] font-medium">{paymentTarget.clientName}</div>
-                <div className="text-[#8B949E]">{paymentTarget.description}</div>
-                <div className="flex items-center justify-between pt-1 font-mono tabular-nums text-[11px]">
-                  <span className="text-[#6E7681]">
-                    Original: {formatMoney(paymentTarget.amountCents ?? 0, currency)}
-                  </span>
-                  <span className="text-emerald-400">
-                    Remaining: {formatMoney(Math.max(0, (paymentTarget.amountCents ?? 0) - (paymentTarget.paidCents ?? 0)), currency)}
-                  </span>
-                </div>
-              </div>
+              {paymentMode === 'split' && onRecordSplitPayment ? (
+                <>
+                  <div>
+                    <label htmlFor="pay-split-client" className="block text-xs text-[#8B949E] mb-1">
+                      Applying Payment To (Oldest Month First)
+                    </label>
+                    <select
+                      id="pay-split-client"
+                      value={splitClientKey}
+                      onChange={(e) => {
+                        const nextKey = e.target.value;
+                        setSplitClientKey(nextKey);
+                        const match = openClients.find((c) => c.clientKey === nextKey);
+                        const nextTarget = openReceivables.find(
+                          (r) => r.clientName.trim().toLowerCase() === nextKey,
+                        );
+                        if (nextTarget) setPaymentTarget(nextTarget);
+                        if (match) {
+                          setPaymentAmountInput((match.remainingCents / 100).toFixed(2));
+                        }
+                        setPaymentError(null);
+                      }}
+                      className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                    >
+                      {openClients.map((client) => (
+                        <option key={client.clientKey} value={client.clientKey}>
+                          {client.clientName} — {client.openCount} open ({formatMoney(client.remainingCents, currency)} total)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {splitPreviewPlan && (
+                    <div className="bg-[#0A0E14] border border-[#1E2736] rounded p-3 text-xs space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#8B949E]">
+                          Total open for{' '}
+                          <span className="text-[#E6EDF3] font-medium">
+                            {splitPreviewPlan.clientName}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPaymentAmountInput((splitPreviewPlan.totalOpenCents / 100).toFixed(2))
+                          }
+                          className="text-[11px] text-emerald-400 hover:text-emerald-300 font-mono tabular-nums"
+                        >
+                          Fill {formatMoney(splitPreviewPlan.totalOpenCents, currency)}
+                        </button>
+                      </div>
+
+                      {splitPreviewPlan.allocations.length > 0 && (
+                        <div className="border-t border-[#1E2736] pt-2 max-h-40 overflow-y-auto">
+                          <table className="w-full text-left border-collapse text-[11px]">
+                            <thead>
+                              <tr className="text-[#6E7681]">
+                                <th className="pb-1 pr-2 font-medium">Month / Item</th>
+                                <th className="pb-1 pr-2 text-right font-medium">Apply</th>
+                                <th className="pb-1 text-right font-medium">After</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#1A2230] font-mono tabular-nums">
+                              {splitPreviewPlan.allocations.map((alloc) => (
+                                <tr key={alloc.receivableId}>
+                                  <td className="py-1.5 pr-2 font-sans text-[#E6EDF3]">
+                                    <span className="font-mono text-[#8B949E]">{alloc.monthLabel}</span>
+                                    {' · '}
+                                    {alloc.description}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-right text-emerald-400 whitespace-nowrap">
+                                    {formatMoney(alloc.appliedCents, currency)}
+                                  </td>
+                                  <td className="py-1.5 text-right whitespace-nowrap">
+                                    {alloc.nextStatus === 'paid' ? (
+                                      <span className="text-emerald-400">Paid</span>
+                                    ) : (
+                                      <span className="text-amber-400">
+                                        {formatMoney(alloc.afterRemainingCents, currency)} left
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {splitPreviewPlan.unappliedCents > 0 && (
+                        <div className="text-[11px] text-red-300 border-t border-red-900/50 pt-1.5">
+                          Exceeds total owed by{' '}
+                          <span className="font-mono tabular-nums">
+                            {formatMoney(splitPreviewPlan.unappliedCents, currency)}
+                          </span>
+                          . Enter {formatMoney(splitPreviewPlan.totalOpenCents, currency)} or less.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  {openReceivables.length > 1 && (
+                    <div>
+                      <label htmlFor="pay-target" className="block text-xs text-[#8B949E] mb-1">
+                        Applying Payment To
+                      </label>
+                      <select
+                        id="pay-target"
+                        value={paymentTarget.id}
+                        onChange={(e) => {
+                          const next = openReceivables.find((r) => r.id === e.target.value);
+                          if (next) {
+                            const rem = Math.max(0, (next.amountCents ?? 0) - (next.paidCents ?? 0));
+                            setPaymentTarget(next);
+                            setSplitClientKey(next.clientName.trim().toLowerCase());
+                            setPaymentAmountInput((rem / 100).toFixed(2));
+                          }
+                        }}
+                        className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+                      >
+                        {openReceivables.map((item) => {
+                          const rem = Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0));
+                          return (
+                            <option key={item.id} value={item.id}>
+                              {item.clientName} — {item.description} ({formatMoney(rem, currency)} left)
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="bg-[#0A0E14] border border-[#1E2736] rounded p-3 text-xs space-y-1">
+                    <div className="text-[#E6EDF3] font-medium">{paymentTarget.clientName}</div>
+                    <div className="text-[#8B949E]">{paymentTarget.description}</div>
+                    <div className="flex items-center justify-between pt-1 font-mono tabular-nums text-[11px]">
+                      <span className="text-[#6E7681]">
+                        Original: {formatMoney(paymentTarget.amountCents ?? 0, currency)}
+                      </span>
+                      <span className="text-emerald-400">
+                        Remaining: {formatMoney(Math.max(0, (paymentTarget.amountCents ?? 0) - (paymentTarget.paidCents ?? 0)), currency)}
+                      </span>
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -1359,13 +1641,15 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                   maxLength={120}
                   value={paymentNote}
                   onChange={(e) => setPaymentNote(e.target.value)}
-                  placeholder="e.g. GCash transfer or partial payment"
+                  placeholder="e.g. GCash transfer or half payment"
                   className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
                 />
               </div>
 
               <div className="text-[11px] text-[#6E7681]">
-                Automatically posts a balanced transaction (Cash/Bank up, Money Owed to You 1200 down).
+                {paymentMode === 'split'
+                  ? 'Posts one balanced entry per affected record (Cash/Bank up, Money Owed to You 1200 down) so each month stays separate and voidable.'
+                  : 'Automatically posts a balanced transaction (Cash/Bank up, Money Owed to You 1200 down).'}
               </div>
 
               {paymentError && (
@@ -1384,10 +1668,17 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={paymentSaving}
+                  disabled={
+                    paymentSaving ||
+                    (paymentMode === 'split' && Boolean(splitPreviewPlan && splitPreviewPlan.unappliedCents > 0))
+                  }
                   className="px-4 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded disabled:opacity-50"
                 >
-                  {paymentSaving ? 'Saving...' : 'Confirm Payment'}
+                  {paymentSaving
+                    ? 'Saving...'
+                    : paymentMode === 'split'
+                    ? 'Confirm Split Payment'
+                    : 'Confirm Payment'}
                 </button>
               </div>
             </form>
