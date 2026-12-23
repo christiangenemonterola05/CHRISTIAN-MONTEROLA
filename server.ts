@@ -8,7 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const MODEL = 'gemini-helium';
+const MODEL = 'gemini-3.5-flash-lite';
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_IMAGE_BASE64_LEN = 8_000_000; // ~6 MB binary image
@@ -40,27 +40,44 @@ function createAiClient(): GoogleGenAI | null {
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+      timeout: 25_000,
+    },
   });
 }
 
-function handleAiError(res: Response, err: unknown, fallback: string): void {
+function handleAiError(res: Response, route: string, err: unknown, fallback: string): void {
   const statusRaw =
     typeof err === 'object' && err !== null && 'status' in err
       ? Number((err as { status?: unknown }).status)
       : NaN;
   const message =
-    err instanceof Error ? err.message : fallback;
+    err instanceof Error ? err.message : String(err ?? fallback);
 
-  if (statusRaw === 400 || statusRaw === 401 || statusRaw === 403 || /api[_\s]?key/i.test(message)) {
+  console.error(`[AI ${route}] error:`, Number.isFinite(statusRaw) ? statusRaw : '', message.slice(0, 300));
+
+  if (statusRaw === 401 || statusRaw === 403 || /api[_\s]?key|unauthorized|permission denied/i.test(message)) {
     res.status(403).json({
       error: 'AI features require a valid GEMINI_API_KEY. Please check Settings > Secrets.',
     });
     return;
   }
-  if (statusRaw === 429) {
+  if (statusRaw === 429 || /\b429\b|rate limit|quota/i.test(message)) {
     res.status(429).json({
-      error: 'AI rate limit reached. Please wait a moment and try again.',
+      error: 'AI daily limit reached for now. Please wait a bit and try again.',
+    });
+    return;
+  }
+  if (statusRaw === 503 || /\b503\b|high demand|overloaded|unavailable/i.test(message)) {
+    res.status(503).json({
+      error: 'AI service is busy right now. Please try again in a moment.',
+    });
+    return;
+  }
+  if (/timeout|timed out|abort/i.test(message)) {
+    res.status(504).json({
+      error: 'AI request took too long. Please try again or use local Apply.',
     });
     return;
   }
@@ -128,7 +145,14 @@ function clampNumber(value: unknown, fallback = 0): number {
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '8mb' }));
+app.use(express.json({ limit: '10mb' }));
+app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+  if (typeof err === 'object' && err !== null && (err as { type?: string }).type === 'entity.too.large') {
+    res.status(413).json({ error: 'Image is too large. Please try a smaller photo.' });
+    return;
+  }
+  next(err);
+});
 
 // Feature #6: Receipt & Invoice Scanner
 app.post('/api/ai/scan-receipt', async (req: Request, res: Response) => {
@@ -234,7 +258,7 @@ app.post('/api/ai/scan-receipt', async (req: Request, res: Response) => {
       suggestedCostCenterId: ccIds.has(suggestedCostCenterId) ? suggestedCostCenterId : '',
     });
   } catch (err) {
-    handleAiError(res, err, 'Could not scan receipt right now. Please try again.');
+    handleAiError(res, 'scan-receipt', err, 'Could not scan receipt right now. Please try again.');
   }
 });
 
@@ -273,7 +297,7 @@ app.post('/api/ai/parse-entry', async (req: Request, res: Response) => {
     `Default date: ${defaultDate}. Currency: ${currency}.`,
     `Available accounts:\n${accountListText || '(none)'}`,
     `Available cost centers:\n${ccListText || '(none)'}`,
-    `Rules: mode is "quick_expense", "quick_income", or "payable_payment". amount is a positive decimal number. Choose categoryAccountId (expense for quick_expense, revenue for quick_income, liability for payable_payment) and paymentAccountId (cash/bank or credit card liability) strictly from the provided ids, or empty string if unclear.`,
+    `Rules: mode is "quick_expense", "quick_income", or "payable_payment". amount is a positive decimal number. memo should be a short clean description (e.g. "PLDT Fiber Internet") without repeating the amount, payment account name, or cost center code. Choose categoryAccountId (expense for quick_expense, revenue for quick_income, liability for payable_payment) and paymentAccountId (cash/bank or credit card liability) strictly from the provided ids, or empty string if unclear.`,
   ].join('\n\n');
 
   try {
@@ -326,7 +350,7 @@ app.post('/api/ai/parse-entry', async (req: Request, res: Response) => {
       costCenterId: ccIds.has(costCenterId) ? costCenterId : '',
     });
   } catch (err) {
-    handleAiError(res, err, 'Could not parse entry right now. Use local Apply instead.');
+    handleAiError(res, 'parse-entry', err, 'Could not parse entry right now. Use local Apply instead.');
   }
 });
 
@@ -423,7 +447,7 @@ app.post('/api/ai/monthly-briefing', async (req: Request, res: Response) => {
       nextSteps: toStringList(parsed.nextSteps, 3),
     });
   } catch (err) {
-    handleAiError(res, err, 'Could not generate monthly briefing right now. Please try again.');
+    handleAiError(res, 'monthly-briefing', err, 'Could not generate monthly briefing right now. Please try again.');
   }
 });
 

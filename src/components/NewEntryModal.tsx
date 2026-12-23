@@ -492,29 +492,57 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
       setSmartNote({ ok: false, text: 'Please select a JPEG, PNG, or WebP receipt image.' });
       return;
     }
-    if (file.size > 6 * 1024 * 1024) {
-      setSmartNote({ ok: false, text: 'Image is too large. Please pick a photo under 6 MB.' });
+    if (file.size > 15 * 1024 * 1024) {
+      setSmartNote({ ok: false, text: 'Image is too large. Please pick a photo under 15 MB.' });
       return;
     }
 
     setScanningReceipt(true);
     setSmartNote(null);
     try {
-      const base64Data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const result = typeof reader.result === 'string' ? reader.result : '';
-          resolve(result);
-        };
-        reader.onerror = () => reject(new Error('read_failed'));
-        reader.readAsDataURL(file);
-      });
+      const prepareImage = async (sourceFile: File): Promise<{ mimeType: string; dataUrl: string }> => {
+        const readAsDataUrl = (blob: Blob) =>
+          new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+            reader.onerror = () => reject(new Error('read_failed'));
+            reader.readAsDataURL(blob);
+          });
+
+        if (sourceFile.size <= 1_000_000) {
+          return { mimeType: sourceFile.type, dataUrl: await readAsDataUrl(sourceFile) };
+        }
+
+        try {
+          const rawUrl = await readAsDataUrl(sourceFile);
+          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error('img_failed'));
+            el.src = rawUrl;
+          });
+          const maxDim = 1600;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return { mimeType: sourceFile.type, dataUrl: rawUrl };
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          return { mimeType: 'image/jpeg', dataUrl: canvas.toDataURL('image/jpeg', 0.85) };
+        } catch {
+          return { mimeType: sourceFile.type, dataUrl: await readAsDataUrl(sourceFile) };
+        }
+      };
+
+      const prepared = await prepareImage(file);
+      const base64Data = prepared.dataUrl;
 
       const resp = await fetch('/api/ai/scan-receipt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          mimeType: file.type,
+          mimeType: prepared.mimeType,
           imageBase64: base64Data,
           defaultDate: date || getDefaultDateForPeriod(defaultPeriod),
           currency,
