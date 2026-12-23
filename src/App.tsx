@@ -281,10 +281,17 @@ export default function App() {
 
   const availablePeriods = useMemo(() => {
     const set = new Set<string>(buildRollingPeriods());
+    set.add('2026-09');
     for (const e of workspace.journalEntries) set.add(e.period);
     for (const b of workspace.budgets) set.add(b.period);
     for (const r of workspace.reconciliationItems) set.add(r.period);
     for (const c of workspace.closedPeriods) set.add(c.period);
+    for (const ar of workspace.receivables ?? []) {
+      if (/^\d{4}-\d{2}/.test(ar.issueDate)) set.add(ar.issueDate.slice(0, 7));
+    }
+    for (const ap of workspace.payables ?? []) {
+      if (/^\d{4}-\d{2}/.test(ap.issueDate)) set.add(ap.issueDate.slice(0, 7));
+    }
     set.add(activePeriod);
     return Array.from(set).sort();
   }, [
@@ -292,6 +299,8 @@ export default function App() {
     workspace.budgets,
     workspace.reconciliationItems,
     workspace.closedPeriods,
+    workspace.receivables,
+    workspace.payables,
     activePeriod,
   ]);
 
