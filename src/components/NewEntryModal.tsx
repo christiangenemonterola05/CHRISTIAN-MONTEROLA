@@ -1,18 +1,29 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Plus, Trash2, X } from 'lucide-react';
+import { BookmarkPlus, Plus, Trash2, X } from 'lucide-react';
 import {
   formatMoney,
   getDefaultDateForPeriod,
   parseMoneyToCents,
   validateJournalEntryLines,
 } from '../accounting/engine';
-import type { Account, CurrencyCode, JournalEntry, JournalLine, JournalStatus } from '../accounting/types';
+import type {
+  Account,
+  CostCenter,
+  CurrencyCode,
+  EntryTemplate,
+  EntryTemplateMode,
+  JournalEntry,
+  JournalLine,
+  JournalStatus,
+} from '../accounting/types';
 import type { StoreActionResult } from '../state/useLedgerStore';
 
 interface NewEntryModalProps {
   open: boolean;
   onClose: () => void;
   accounts: Account[];
+  costCenters?: CostCenter[];
+  entryTemplates?: EntryTemplate[];
   currency: CurrencyCode;
   defaultPeriod: string;
   editingEntry?: JournalEntry | null;
@@ -21,6 +32,7 @@ interface NewEntryModalProps {
     memo: string;
     reference: string;
     receiptNote?: string;
+    costCenterId?: string;
     source: JournalEntry['source'];
     status: JournalStatus;
     lines: JournalLine[];
@@ -31,8 +43,20 @@ interface NewEntryModalProps {
     memo: string;
     reference: string;
     receiptNote?: string;
+    costCenterId?: string;
     lines: JournalLine[];
   }) => Promise<StoreActionResult>;
+  onSaveTemplate?: (input: {
+    name: string;
+    mode: EntryTemplateMode;
+    memo: string;
+    amountCents: number;
+    categoryAccountId: string;
+    paymentAccountId: string;
+    costCenterId?: string;
+    reference?: string;
+  }) => Promise<StoreActionResult>;
+  onDeleteTemplate?: (id: string) => Promise<void>;
 }
 
 interface DraftLine {
@@ -41,19 +65,25 @@ interface DraftLine {
   debitInput: string;
   creditInput: string;
   memo: string;
+  costCenterId?: string;
 }
 
 export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   open,
   onClose,
   accounts,
+  costCenters = [],
+  entryTemplates = [],
   currency,
   defaultPeriod,
   editingEntry,
   onSubmit,
   onUpdate,
+  onSaveTemplate,
+  onDeleteTemplate,
 }) => {
   const activeAccounts = useMemo(() => accounts.filter((a) => a.isActive), [accounts]);
+  const activeCostCenters = useMemo(() => costCenters.filter((c) => c.isActive), [costCenters]);
   const expenseAccounts = useMemo(
     () => activeAccounts.filter((a) => a.type === 'expense'),
     [activeAccounts],
@@ -82,9 +112,13 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   const [memo, setMemo] = useState('');
   const [reference, setReference] = useState('');
   const [receiptNote, setReceiptNote] = useState('');
+  const [costCenterId, setCostCenterId] = useState('');
   const [amountInput, setAmountInput] = useState('');
   const [categoryAccountId, setCategoryAccountId] = useState(expenseAccounts[0]?.id ?? '');
   const [paymentAccountId, setPaymentAccountId] = useState(fundingAccounts[0]?.id ?? '');
+  const [savingTplOpen, setSavingTplOpen] = useState(false);
+  const [tplName, setTplName] = useState('');
+  const [tplMessage, setTplMessage] = useState<string | null>(null);
 
   const [lines, setLines] = useState<DraftLine[]>([
     {
@@ -109,11 +143,15 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
+    setSavingTplOpen(false);
+    setTplName('');
+    setTplMessage(null);
     if (editingEntry) {
       setDate(editingEntry.date);
       setMemo(editingEntry.memo);
       setReference(editingEntry.reference);
       setReceiptNote(editingEntry.receiptNote ?? '');
+      setCostCenterId(editingEntry.costCenterId ?? '');
 
       const twoLines = editingEntry.lines.length === 2;
       const drLine = editingEntry.lines.find((l) => l.debitCents > 0);
@@ -165,6 +203,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
             debitInput: l.debitCents > 0 ? (l.debitCents / 100).toFixed(2) : '',
             creditInput: l.creditCents > 0 ? (l.creditCents / 100).toFixed(2) : '',
             memo: l.memo ?? '',
+            costCenterId: l.costCenterId ?? '',
           })),
         );
       }
@@ -176,6 +215,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
     setMemo('');
     setReference('');
     setReceiptNote('');
+    setCostCenterId('');
     setAmountInput('');
     setCategoryAccountId(expenseAccounts[0]?.id ?? '');
     setPaymentAccountId(fundingAccounts[0]?.id ?? '');
@@ -294,6 +334,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
         debitCents: parseMoneyToCents(l.debitInput),
         creditCents: parseMoneyToCents(l.creditInput),
         memo: l.memo.trim(),
+        ...(l.costCenterId ? { costCenterId: l.costCenterId } : {}),
       };
     });
   })();
@@ -354,6 +395,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
             memo: memo.trim(),
             reference: reference.trim(),
             receiptNote: receiptNote.trim(),
+            costCenterId: costCenterId || undefined,
             lines: builtLines,
           })
         : await onSubmit({
@@ -361,6 +403,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
             memo: memo.trim(),
             reference: reference.trim(),
             receiptNote: receiptNote.trim(),
+            costCenterId: costCenterId || undefined,
             source: mode === 'double_entry' ? 'manual' : mode,
             status,
             lines: builtLines,
@@ -406,53 +449,154 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
           </button>
         </div>
 
-        <div className="px-5 pt-4">
-          <div className="inline-flex p-1 bg-[#0A0E14] border border-[#1E2736] rounded-md gap-1">
-            <button
-              type="button"
-              onClick={() => handleModeSwitch('quick_expense')}
-              className={`px-3 py-1.5 text-xs font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
-                mode === 'quick_expense'
-                  ? 'bg-[#18202C] text-emerald-400'
-                  : 'text-[#8B949E] hover:text-[#E6EDF3]'
-              }`}
-            >
-              Expense
-            </button>
-            <button
-              type="button"
-              onClick={() => handleModeSwitch('quick_income')}
-              className={`px-3 py-1.5 text-xs font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
-                mode === 'quick_income'
-                  ? 'bg-[#18202C] text-emerald-400'
-                  : 'text-[#8B949E] hover:text-[#E6EDF3]'
-              }`}
-            >
-              Income
-            </button>
-            <button
-              type="button"
-              onClick={() => handleModeSwitch('payable_payment')}
-              className={`px-3 py-1.5 text-xs font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
-                mode === 'payable_payment'
-                  ? 'bg-[#18202C] text-emerald-400'
-                  : 'text-[#8B949E] hover:text-[#E6EDF3]'
-              }`}
-            >
-              Pay Bill / Loan
-            </button>
-            <button
-              type="button"
-              onClick={() => handleModeSwitch('double_entry')}
-              className={`px-3 py-1.5 text-xs font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
-                mode === 'double_entry'
-                  ? 'bg-[#18202C] text-emerald-400'
-                  : 'text-[#8B949E] hover:text-[#E6EDF3]'
-              }`}
-            >
-              Journal Entry
-            </button>
+        <div className="px-5 pt-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex p-1 bg-[#0A0E14] border border-[#1E2736] rounded-md gap-1">
+              <button
+                type="button"
+                onClick={() => handleModeSwitch('quick_expense')}
+                className={`px-3 py-1.5 text-xs font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
+                  mode === 'quick_expense'
+                    ? 'bg-[#18202C] text-emerald-400'
+                    : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                }`}
+              >
+                Expense
+              </button>
+              <button
+                type="button"
+                onClick={() => handleModeSwitch('quick_income')}
+                className={`px-3 py-1.5 text-xs font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
+                  mode === 'quick_income'
+                    ? 'bg-[#18202C] text-emerald-400'
+                    : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                }`}
+              >
+                Income
+              </button>
+              <button
+                type="button"
+                onClick={() => handleModeSwitch('payable_payment')}
+                className={`px-3 py-1.5 text-xs font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
+                  mode === 'payable_payment'
+                    ? 'bg-[#18202C] text-emerald-400'
+                    : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                }`}
+              >
+                Pay Bill / Loan
+              </button>
+              <button
+                type="button"
+                onClick={() => handleModeSwitch('double_entry')}
+                className={`px-3 py-1.5 text-xs font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
+                  mode === 'double_entry'
+                    ? 'bg-[#18202C] text-emerald-400'
+                    : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                }`}
+              >
+                Journal Entry
+              </button>
+            </div>
+
+            {!isEditing && mode !== 'double_entry' && onSaveTemplate && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSavingTplOpen((prev) => !prev);
+                  if (!tplName && memo.trim()) setTplName(memo.trim().slice(0, 40));
+                  setTplMessage(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-[#8B949E] hover:text-emerald-300 border border-[#242E3F] hover:border-emerald-800/60 rounded transition-colors"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" />
+                Save as Template
+              </button>
+            )}
           </div>
+
+          {!isEditing && entryTemplates.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-[#6E7681] mr-1">Quick Templates:</span>
+              {entryTemplates.map((tpl) => (
+                <div
+                  key={tpl.id}
+                  className="inline-flex items-center bg-[#0A0E14] border border-[#242E3F] rounded overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode(tpl.mode);
+                      setMemo(tpl.memo);
+                      setReference(tpl.reference);
+                      setAmountInput(tpl.amountCents > 0 ? (tpl.amountCents / 100).toFixed(2) : '');
+                      setCategoryAccountId(tpl.categoryAccountId);
+                      setPaymentAccountId(tpl.paymentAccountId);
+                      setCostCenterId(tpl.costCenterId ?? '');
+                      setErrorMsg(null);
+                    }}
+                    className="px-2.5 py-1 text-[11px] text-[#E6EDF3] hover:text-emerald-300 hover:bg-[#161F2D] transition-colors"
+                  >
+                    {tpl.name}
+                  </button>
+                  {onDeleteTemplate && (
+                    <button
+                      type="button"
+                      aria-label={`Delete template ${tpl.name}`}
+                      onClick={() => onDeleteTemplate(tpl.id)}
+                      className="px-1.5 py-1 text-[#6E7681] hover:text-red-400 border-l border-[#1E2736]"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {savingTplOpen && onSaveTemplate && mode !== 'double_entry' && (
+            <div className="flex flex-wrap items-center gap-2 p-2.5 bg-[#0A0E14] border border-[#242E3F] rounded">
+              <input
+                type="text"
+                aria-label="Template name"
+                maxLength={80}
+                value={tplName}
+                onChange={(e) => setTplName(e.target.value)}
+                placeholder="Template name (e.g. Monthly Internet)"
+                className="flex-1 min-w-[180px] px-2.5 py-1.5 text-xs bg-[#11161F] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await onSaveTemplate({
+                    name: tplName,
+                    mode,
+                    memo,
+                    amountCents: parseMoneyToCents(amountInput),
+                    categoryAccountId,
+                    paymentAccountId,
+                    costCenterId,
+                    reference,
+                  });
+                  if (!res.ok) {
+                    setErrorMsg(res.error ?? 'Could not save template.');
+                    return;
+                  }
+                  setTplName('');
+                  setSavingTplOpen(false);
+                  setTplMessage(res.message ?? 'Template saved.');
+                }}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded"
+              >
+                Save Template
+              </button>
+            </div>
+          )}
+
+          {tplMessage && (
+            <div role="status" className="text-[11px] text-emerald-400">
+              {tplMessage}
+            </div>
+          )}
         </div>
 
         <div className="p-5 space-y-4 overflow-y-auto">
@@ -682,7 +826,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label htmlFor="entry-ref" className="block text-xs font-medium text-[#8B949E] mb-1">
                 Receipt / Reference # (Optional)
@@ -706,9 +850,27 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
                 maxLength={300}
                 value={receiptNote}
                 onChange={(e) => setReceiptNote(e.target.value)}
-                placeholder="e.g. https://drive.google.com/... or Folder 2"
+                placeholder="e.g. Drive link or Folder 2"
                 className="w-full px-3 py-2 text-sm bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] placeholder:text-[#485263] focus:outline-none focus:border-emerald-500"
               />
+            </div>
+            <div>
+              <label htmlFor="entry-cost-center" className="block text-xs font-medium text-[#8B949E] mb-1">
+                Cost Center (Optional)
+              </label>
+              <select
+                id="entry-cost-center"
+                value={costCenterId}
+                onChange={(e) => setCostCenterId(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
+              >
+                <option value="">None (Unassigned)</option>
+                {activeCostCenters.map((cc) => (
+                  <option key={cc.id} value={cc.id}>
+                    {cc.code} · {cc.name}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 

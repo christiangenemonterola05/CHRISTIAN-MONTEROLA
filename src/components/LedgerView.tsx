@@ -1,13 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Download, ExternalLink, Pencil, Plus, RotateCcw, Check } from 'lucide-react';
 import { formatMoney } from '../accounting/engine';
-import type { Account, CurrencyCode, JournalEntry, JournalStatus } from '../accounting/types';
+import type { Account, CostCenter, CurrencyCode, JournalEntry, JournalStatus } from '../accounting/types';
 import type { StoreActionResult } from '../state/useLedgerStore';
 import { downloadCsvReport } from '../utils/exportReports';
 
 interface LedgerViewProps {
   entries: JournalEntry[];
   accounts: Account[];
+  costCenters?: CostCenter[];
   currency: CurrencyCode;
   activePeriod: string;
   isPeriodClosed: (period: string) => boolean;
@@ -23,6 +24,7 @@ interface LedgerViewProps {
 export const LedgerView: React.FC<LedgerViewProps> = ({
   entries,
   accounts,
+  costCenters = [],
   currency,
   activePeriod,
   isPeriodClosed,
@@ -38,11 +40,13 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | JournalStatus>('all');
   const [periodScope, setPeriodScope] = useState<'selected' | 'all'>('selected');
   const [accountFilter, setAccountFilter] = useState<string>(initialAccountFilter ?? '');
+  const [costCenterFilter, setCostCenterFilter] = useState<string>('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const effectiveAccountFilter = initialAccountFilter ?? accountFilter;
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
+  const costCenterMap = useMemo(() => new Map(costCenters.map((c) => [c.id, c])), [costCenters]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -52,8 +56,18 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       if (effectiveAccountFilter && !e.lines.some((l) => l.accountId === effectiveAccountFilter)) {
         return false;
       }
+      if (costCenterFilter === '__unassigned__') {
+        const hasCc = Boolean(e.costCenterId) || e.lines.some((l) => Boolean(l.costCenterId));
+        if (hasCc) return false;
+      } else if (costCenterFilter) {
+        const match =
+          e.costCenterId === costCenterFilter ||
+          e.lines.some((l) => (l.costCenterId || e.costCenterId || '') === costCenterFilter);
+        if (!match) return false;
+      }
       if (q) {
-        const hay = `${e.entryNumber} ${e.memo} ${e.reference} ${e.receiptNote ?? ''} ${e.lines
+        const ccName = e.costCenterId ? costCenterMap.get(e.costCenterId)?.name ?? '' : '';
+        const hay = `${e.entryNumber} ${e.memo} ${e.reference} ${e.receiptNote ?? ''} ${ccName} ${e.lines
           .map((l) => {
             const liveAcc = accountMap.get(l.accountId);
             return `${liveAcc?.code ?? l.accountCode} ${liveAcc?.name ?? l.accountName}`;
@@ -63,7 +77,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       }
       return true;
     });
-  }, [entries, periodScope, activePeriod, statusFilter, effectiveAccountFilter, search, accountMap]);
+  }, [entries, periodScope, activePeriod, statusFilter, effectiveAccountFilter, costCenterFilter, search, accountMap, costCenterMap]);
 
   const handleExportCsv = async () => {
     const headers = [
@@ -74,6 +88,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       'Reconciled',
       'Memo',
       'Receipt Note',
+      'Cost Center',
       'Account Code',
       'Account Name',
       'Debit',
@@ -83,6 +98,8 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
     for (const entry of filtered) {
       for (const line of entry.lines) {
         const liveAcc = accountMap.get(line.accountId);
+        const ccId = line.costCenterId || entry.costCenterId || '';
+        const cc = ccId ? costCenterMap.get(ccId) : undefined;
         rows.push([
           entry.entryNumber,
           entry.date,
@@ -91,6 +108,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
           entry.reconciled ? 'Yes' : 'No',
           entry.memo,
           entry.receiptNote ?? '',
+          cc ? `${cc.code} ${cc.name}` : '',
           liveAcc?.code ?? line.accountCode,
           liveAcc?.name ?? line.accountName,
           (line.debitCents / 100).toFixed(2),
@@ -120,6 +138,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       <div className="bg-[#11161F] border border-[#1E2736] rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
           <input
+            id="ledger-search-input"
             type="search"
             aria-label="Search entries"
             value={search}
@@ -166,6 +185,23 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
               </option>
             ))}
           </select>
+
+          {costCenters.length > 0 && (
+            <select
+              aria-label="Filter by cost center"
+              value={costCenterFilter}
+              onChange={(e) => setCostCenterFilter(e.target.value)}
+              className="px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500 max-w-[180px]"
+            >
+              <option value="">All Cost Centers</option>
+              <option value="__unassigned__">Unassigned</option>
+              {costCenters.map((cc) => (
+                <option key={cc.id} value={cc.id}>
+                  {cc.code} · {cc.name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -261,6 +297,11 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                             <span>
                               Ref: {entry.reference || '—'} · {entry.source.replace('_', ' ')}
                             </span>
+                            {entry.costCenterId && costCenterMap.get(entry.costCenterId) && (
+                              <span className="text-emerald-400">
+                                · [{costCenterMap.get(entry.costCenterId)?.code}]
+                              </span>
+                            )}
                             {entry.receiptNote && entry.receiptNote.trim() && (
                               /^https?:\/\//i.test(entry.receiptNote.trim()) ? (
                                 <a

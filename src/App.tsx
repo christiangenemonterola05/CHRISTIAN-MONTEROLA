@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckSquare,
@@ -6,6 +6,8 @@ import {
   CloudOff,
   Download,
   FileSpreadsheet,
+  FolderKanban,
+  Keyboard,
   LayoutDashboard,
   ListTree,
   LogIn,
@@ -14,6 +16,7 @@ import {
   Package,
   PieChart,
   Plus,
+  Receipt,
   RotateCcw,
   Upload,
   Users,
@@ -36,9 +39,11 @@ import type { CurrencyCode, JournalEntry } from './accounting/types';
 import { AssetsInventoryView } from './components/AssetsInventoryView';
 import { BudgetsView } from './components/BudgetsView';
 import { ChartOfAccountsView } from './components/ChartOfAccountsView';
+import { DirectoryCostCentersView } from './components/DirectoryCostCentersView';
 import { LedgerView } from './components/LedgerView';
 import { NewEntryModal } from './components/NewEntryModal';
 import { OverviewView, type WorkspaceTab } from './components/OverviewView';
+import { PayablesView } from './components/PayablesView';
 import { ReceivablesView } from './components/ReceivablesView';
 import { ReconciliationView } from './components/ReconciliationView';
 import { StatementsView } from './components/StatementsView';
@@ -60,9 +65,11 @@ const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof LayoutDashboard
   { id: 'accounts', label: 'Chart of Accounts', icon: ListTree },
   { id: 'assets', label: 'Assets & Inventory', icon: Package },
   { id: 'receivables', label: 'Receivables', icon: Users },
+  { id: 'payables', label: 'Payables', icon: Receipt },
   { id: 'budgets', label: 'Budgets', icon: PieChart },
   { id: 'reconciliation', label: 'Reconciliation', icon: CheckSquare },
   { id: 'statements', label: 'Reports', icon: FileSpreadsheet },
+  { id: 'directory', label: 'Contacts & Cost Centers', icon: FolderKanban },
 ];
 
 export default function App() {
@@ -110,6 +117,20 @@ export default function App() {
     deleteReceivable,
     syncReceivablesToLedger,
     restoreVoidedReceivablePayments,
+    addCostCenter,
+    updateCostCenter,
+    toggleCostCenterActive,
+    deleteCostCenter,
+    addPayable,
+    recordPayablePayment,
+    deletePayable,
+    syncPayablesToLedger,
+    restoreVoidedPayablePayments,
+    addContact,
+    updateContact,
+    deleteContact,
+    addEntryTemplate,
+    deleteEntryTemplate,
     syncLocalDataToCloud,
     restoreWorkspaceBackup,
     loginWithGoogle,
@@ -120,13 +141,117 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
   const [activePeriod, setActivePeriod] = useState<string>(() => getCurrentPeriod());
   const [ledgerAccountFilter, setLedgerAccountFilter] = useState<string | null>(null);
+  const [budgetCostCenterFilter, setBudgetCostCenterFilter] = useState<string>('');
   const [cashOutflowOnly, setCashOutflowOnly] = useState(false);
   const [newEntryOpen, setNewEntryOpen] = useState(false);
   const [editingEntry, setEditingEntry] = useState<JournalEntry | null>(null);
+  const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [backupFeedback, setBackupFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
+  const gChordTimerRef = useRef<number | null>(null);
+  const gChordActiveRef = useRef(false);
+
+  useEffect(() => {
+    const clearChord = () => {
+      gChordActiveRef.current = false;
+      if (gChordTimerRef.current !== null) {
+        window.clearTimeout(gChordTimerRef.current);
+        gChordTimerRef.current = null;
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        clearChord();
+        if (shortcutsHelpOpen) {
+          setShortcutsHelpOpen(false);
+          return;
+        }
+        if (newEntryOpen) {
+          setNewEntryOpen(false);
+          setEditingEntry(null);
+          return;
+        }
+        if (mobileMenuOpen) {
+          setMobileMenuOpen(false);
+        }
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+
+      if (e.key === '?') {
+        e.preventDefault();
+        clearChord();
+        setShortcutsHelpOpen((prev) => !prev);
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+
+      if (gChordActiveRef.current) {
+        clearChord();
+        const tabMap: Record<string, WorkspaceTab> = {
+          o: 'overview',
+          t: 'ledger',
+          a: 'accounts',
+          r: 'receivables',
+          p: 'payables',
+          b: 'budgets',
+          s: 'statements',
+          c: 'directory',
+        };
+        const nextTab = tabMap[lower];
+        if (nextTab) {
+          e.preventDefault();
+          setActiveTab(nextTab);
+          setMobileMenuOpen(false);
+        }
+        return;
+      }
+
+      if (lower === 'g') {
+        e.preventDefault();
+        gChordActiveRef.current = true;
+        gChordTimerRef.current = window.setTimeout(clearChord, 1000);
+        return;
+      }
+
+      if (lower === 'n') {
+        e.preventDefault();
+        setEditingEntry(null);
+        setNewEntryOpen(true);
+        return;
+      }
+
+      if (e.key === '/') {
+        e.preventDefault();
+        setActiveTab('ledger');
+        setMobileMenuOpen(false);
+        window.setTimeout(() => {
+          const el = document.getElementById('ledger-search-input');
+          if (el instanceof HTMLInputElement) {
+            el.focus();
+            el.select();
+          }
+        }, 0);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      clearChord();
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [newEntryOpen, shortcutsHelpOpen, mobileMenuOpen]);
 
   const handleDownloadBackup = () => {
     const payload = buildWorkspaceBackupPayload(workspace);
@@ -213,7 +338,10 @@ export default function App() {
         workspace.accounts,
         workspace.journalEntries,
         activePeriod,
-        { cashOutflowOnly },
+        {
+          cashOutflowOnly,
+          costCenterId: budgetCostCenterFilter || undefined,
+        },
       ),
     [
       workspace.budgets,
@@ -221,6 +349,7 @@ export default function App() {
       workspace.journalEntries,
       activePeriod,
       cashOutflowOnly,
+      budgetCostCenterFilter,
     ],
   );
 
@@ -326,6 +455,15 @@ export default function App() {
               Restore
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShortcutsHelpOpen(true)}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] text-[#8B949E] hover:text-[#E6EDF3] bg-[#11161F] border border-[#1E2736] hover:border-[#242E3F] rounded transition-colors whitespace-nowrap"
+          >
+            <Keyboard className="w-3 h-3" />
+            Shortcuts (?)
+          </button>
 
           {!confirmClear ? (
             <button
@@ -715,6 +853,7 @@ export default function App() {
             <LedgerView
               entries={workspace.journalEntries}
               accounts={workspace.accounts}
+              costCenters={workspace.costCenters ?? []}
               currency={workspace.baseCurrency}
               activePeriod={activePeriod}
               isPeriodClosed={isPeriodClosed}
@@ -774,6 +913,7 @@ export default function App() {
               journalEntries={workspace.journalEntries}
               trialBalance={trialBalance}
               receivables={workspace.receivables ?? []}
+              contacts={workspace.contacts ?? []}
               onAddReceivable={addReceivable}
               onRecordPayment={recordReceivablePayment}
               onDeleteReceivable={deleteReceivable}
@@ -782,11 +922,32 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'payables' && (
+            <PayablesView
+              currency={workspace.baseCurrency}
+              activePeriod={activePeriod}
+              accounts={workspace.accounts}
+              journalEntries={workspace.journalEntries}
+              trialBalance={trialBalance}
+              payables={workspace.payables ?? []}
+              contacts={workspace.contacts ?? []}
+              costCenters={workspace.costCenters ?? []}
+              onAddPayable={addPayable}
+              onRecordPayment={recordPayablePayment}
+              onDeletePayable={deletePayable}
+              onSyncPayablesToLedger={syncPayablesToLedger}
+              onRestoreVoidedPayments={restoreVoidedPayablePayments}
+            />
+          )}
+
           {activeTab === 'budgets' && (
             <BudgetsView
               period={activePeriod}
               currency={workspace.baseCurrency}
               accounts={workspace.accounts}
+              costCenters={workspace.costCenters ?? []}
+              costCenterFilter={budgetCostCenterFilter}
+              onCostCenterFilterChange={setBudgetCostCenterFilter}
               budgets={budgets}
               recurringBills={workspace.recurringBills ?? []}
               realTimeCashOutflowCents={realTimeCashOutflowCents}
@@ -819,12 +980,31 @@ export default function App() {
               period={activePeriod}
               currency={workspace.baseCurrency}
               isPeriodClosed={periodClosed}
+              accounts={workspace.accounts}
+              entries={workspace.journalEntries}
+              costCenters={workspace.costCenters ?? []}
+              receivables={workspace.receivables ?? []}
+              payables={workspace.payables ?? []}
               pnl={pnl}
               balanceSheet={balanceSheet}
               trialBalance={trialBalance}
               cashFlow={cashFlow}
               onClosePeriod={closeAccountingPeriod}
               onRecordExport={recordReportExport}
+            />
+          )}
+
+          {activeTab === 'directory' && (
+            <DirectoryCostCentersView
+              costCenters={workspace.costCenters ?? []}
+              contacts={workspace.contacts ?? []}
+              onAddCostCenter={addCostCenter}
+              onUpdateCostCenter={updateCostCenter}
+              onToggleCostCenterActive={toggleCostCenterActive}
+              onDeleteCostCenter={deleteCostCenter}
+              onAddContact={addContact}
+              onUpdateContact={updateContact}
+              onDeleteContact={deleteContact}
             />
           )}
         </main>
@@ -837,12 +1017,92 @@ export default function App() {
           setEditingEntry(null);
         }}
         accounts={workspace.accounts}
+        costCenters={workspace.costCenters ?? []}
+        entryTemplates={workspace.entryTemplates ?? []}
         currency={workspace.baseCurrency}
         defaultPeriod={activePeriod}
         editingEntry={editingEntry}
         onSubmit={createJournalEntry}
         onUpdate={updateJournalEntry}
+        onSaveTemplate={addEntryTemplate}
+        onDeleteTemplate={deleteEntryTemplate}
       />
+
+      {shortcutsHelpOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          onClick={() => setShortcutsHelpOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Keyboard shortcuts"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-[#11161F] border border-[#242E3F] rounded-lg overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-[#1E2736] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Keyboard className="w-4 h-4 text-emerald-400" />
+                <h2 className="text-sm font-semibold font-display text-[#E6EDF3]">
+                  Keyboard Shortcuts
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close shortcuts help"
+                onClick={() => setShortcutsHelpOpen(false)}
+                className="p-1 text-[#8B949E] hover:text-[#E6EDF3]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="space-y-2">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[#6E7681]">
+                  Quick Actions
+                </div>
+                {[
+                  ['N', 'New transaction entry'],
+                  ['/', 'Search Transactions'],
+                  ['?', 'Toggle this shortcuts help'],
+                  ['Esc', 'Close open dialog or drawer'],
+                ].map(([key, desc]) => (
+                  <div key={key} className="flex items-center justify-between py-1 border-b border-[#1A2230] last:border-b-0">
+                    <span className="text-[#C9D1D9]">{desc}</span>
+                    <kbd className="px-2 py-0.5 font-mono text-[11px] text-emerald-300 bg-[#0A0E14] border border-[#242E3F] rounded">
+                      {key}
+                    </kbd>
+                  </div>
+                ))}
+              </div>
+              <div className="space-y-2">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[#6E7681]">
+                  Navigation (press G, then key)
+                </div>
+                <div className="grid grid-cols-2 gap-x-4 gap-y-1.5">
+                  {[
+                    ['G O', 'Overview'],
+                    ['G T', 'Transactions'],
+                    ['G R', 'Receivables'],
+                    ['G P', 'Payables'],
+                    ['G B', 'Budgets'],
+                    ['G S', 'Reports'],
+                    ['G A', 'Accounts'],
+                    ['G C', 'Contacts & CC'],
+                  ].map(([key, desc]) => (
+                    <div key={key} className="flex items-center justify-between gap-2">
+                      <span className="text-[#8B949E] truncate">{desc}</span>
+                      <kbd className="px-1.5 py-0.5 font-mono text-[10px] text-[#E6EDF3] bg-[#0A0E14] border border-[#242E3F] rounded shrink-0">
+                        {key}
+                      </kbd>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

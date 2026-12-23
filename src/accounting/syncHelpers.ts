@@ -10,6 +10,10 @@ export interface LocalSyncSummary {
   inventoryCount: number;
   recurringBillCount: number;
   receivableCount: number;
+  costCenterCount: number;
+  payableCount: number;
+  contactCount: number;
+  entryTemplateCount: number;
   customAccountCount: number;
   totalCount: number;
 }
@@ -42,6 +46,10 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
   const inventoryCount = local.inventoryItems.length;
   const recurringBillCount = (local.recurringBills ?? []).length;
   const receivableCount = (local.receivables ?? []).length;
+  const costCenterCount = (local.costCenters ?? []).length;
+  const payableCount = (local.payables ?? []).length;
+  const contactCount = (local.contacts ?? []).length;
+  const entryTemplateCount = (local.entryTemplates ?? []).length;
 
   const totalCount =
     entryCount +
@@ -52,6 +60,10 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
     inventoryCount +
     recurringBillCount +
     receivableCount +
+    costCenterCount +
+    payableCount +
+    contactCount +
+    entryTemplateCount +
     customAccountCount;
 
   return {
@@ -63,6 +75,10 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
     inventoryCount,
     recurringBillCount,
     receivableCount,
+    costCenterCount,
+    payableCount,
+    contactCount,
+    entryTemplateCount,
     customAccountCount,
     totalCount,
   };
@@ -109,6 +125,10 @@ export function buildWorkspaceBackupPayload(workspace: WorkspaceState): Workspac
       inventoryItems: workspace.inventoryItems,
       recurringBills: workspace.recurringBills ?? [],
       receivables: workspace.receivables ?? [],
+      costCenters: workspace.costCenters ?? [],
+      payables: workspace.payables ?? [],
+      contacts: workspace.contacts ?? [],
+      entryTemplates: workspace.entryTemplates ?? [],
     },
   };
 }
@@ -198,6 +218,30 @@ export function parseWorkspaceBackupJson(
       receivables: Array.isArray(candidate.receivables)
         ? (candidate.receivables as NonNullable<WorkspaceState['receivables']>).map((rec) => ({
             ...rec,
+            ownerId,
+          }))
+        : [],
+      costCenters: Array.isArray(candidate.costCenters)
+        ? (candidate.costCenters as NonNullable<WorkspaceState['costCenters']>).map((cc) => ({
+            ...cc,
+            ownerId,
+          }))
+        : [],
+      payables: Array.isArray(candidate.payables)
+        ? (candidate.payables as NonNullable<WorkspaceState['payables']>).map((pay) => ({
+            ...pay,
+            ownerId,
+          }))
+        : [],
+      contacts: Array.isArray(candidate.contacts)
+        ? (candidate.contacts as NonNullable<WorkspaceState['contacts']>).map((c) => ({
+            ...c,
+            ownerId,
+          }))
+        : [],
+      entryTemplates: Array.isArray(candidate.entryTemplates)
+        ? (candidate.entryTemplates as NonNullable<WorkspaceState['entryTemplates']>).map((t) => ({
+            ...t,
             ownerId,
           }))
         : [],

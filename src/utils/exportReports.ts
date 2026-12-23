@@ -1,13 +1,15 @@
 import { buildCsvString, formatMoney, formatPeriodLabel } from '../accounting/engine';
 import type {
+  AgingReport,
   BalanceSheetReport,
   CashFlowReport,
   CurrencyCode,
+  IncomeComparisonReport,
   IncomeStatementReport,
   TrialBalanceReport,
 } from '../accounting/types';
 
-export type StatementTab = 'pnl' | 'balance_sheet' | 'trial_balance' | 'cash_flow';
+export type StatementTab = 'pnl' | 'balance_sheet' | 'trial_balance' | 'cash_flow' | 'aging';
 
 export interface HtmlReportSection {
   heading: string;
@@ -26,18 +28,157 @@ export interface StatementHtmlReportSpec {
 export function buildStatementReportSpec(params: {
   tab: StatementTab;
   period: string;
+  rangeLabel?: string;
+  costCenterLabel?: string;
   currency: CurrencyCode;
   isPeriodClosed: boolean;
   pnl: IncomeStatementReport;
   balanceSheet: BalanceSheetReport;
   trialBalance: TrialBalanceReport;
   cashFlow: CashFlowReport;
+  aging?: AgingReport;
+  comparison?: IncomeComparisonReport | null;
 }): StatementHtmlReportSpec {
-  const { tab, period, currency, isPeriodClosed, pnl, balanceSheet, trialBalance, cashFlow } = params;
-  const periodLabel = formatPeriodLabel(period);
-  const subtitle = `Currency: ${currency} · Month Status: ${isPeriodClosed ? 'Closed & Locked' : 'Open'}`;
+  const {
+    tab,
+    period,
+    rangeLabel,
+    costCenterLabel,
+    currency,
+    isPeriodClosed,
+    pnl,
+    balanceSheet,
+    trialBalance,
+    cashFlow,
+    aging,
+    comparison,
+  } = params;
+  const periodLabel = rangeLabel || formatPeriodLabel(period);
+  const ccNote = costCenterLabel ? ` · Cost Center: ${costCenterLabel}` : '';
+  const subtitle = `Currency: ${currency} · Month Status: ${isPeriodClosed ? 'Closed & Locked' : 'Open'}${ccNote}`;
+
+  if (tab === 'aging' && aging) {
+    const bucketLabel = (b: string) =>
+      b === 'current'
+        ? 'Current'
+        : b === 'days_1_30'
+        ? '1–30 days'
+        : b === 'days_31_60'
+        ? '31–60 days'
+        : b === 'days_61_90'
+        ? '61–90 days'
+        : '90+ days';
+    return {
+      filename: `GitBooks_AgingReport_${aging.asOfDate}.html`,
+      title: `Aging Report (AR & AP) — As of ${aging.asOfDate}`,
+      subtitle: `Currency: ${currency}`,
+      recordName: 'Aging Report',
+      sections: [
+        {
+          heading: 'Summary by Overdue Bucket',
+          headers: ['Bucket', 'Receivables (Owed to You)', 'Payables (You Owe)'],
+          rows: [
+            ['Current', formatMoney(aging.receivables.currentCents, currency), formatMoney(aging.payables.currentCents, currency)],
+            ['1–30 days', formatMoney(aging.receivables.days1To30Cents, currency), formatMoney(aging.payables.days1To30Cents, currency)],
+            ['31–60 days', formatMoney(aging.receivables.days31To60Cents, currency), formatMoney(aging.payables.days31To60Cents, currency)],
+            ['61–90 days', formatMoney(aging.receivables.days61To90Cents, currency), formatMoney(aging.payables.days61To90Cents, currency)],
+            ['90+ days', formatMoney(aging.receivables.days90PlusCents, currency), formatMoney(aging.payables.days90PlusCents, currency)],
+            ['Total Open', formatMoney(aging.receivables.totalCents, currency), formatMoney(aging.payables.totalCents, currency)],
+          ],
+        },
+        {
+          heading: 'Open Receivables (Who Owes You)',
+          headers: ['Person / Client', 'Description', 'Due Date', 'Days Overdue', 'Bucket', 'Balance'],
+          rows: aging.receivables.rows.map((r) => [
+            r.partyName,
+            r.description,
+            r.dueDate || r.issueDate,
+            r.daysOverdue,
+            bucketLabel(r.bucket),
+            formatMoney(r.remainingCents, currency),
+          ]),
+        },
+        {
+          heading: 'Open Payables (Who You Owe)',
+          headers: ['Supplier / Lender', 'Description', 'Due Date', 'Days Overdue', 'Bucket', 'Balance'],
+          rows: aging.payables.rows.map((r) => [
+            r.partyName,
+            r.description,
+            r.dueDate || r.issueDate,
+            r.daysOverdue,
+            bucketLabel(r.bucket),
+            formatMoney(r.remainingCents, currency),
+          ]),
+        },
+      ],
+    };
+  }
 
   if (tab === 'pnl') {
+    if (comparison) {
+      const fmtPct = (p: number | null) => (p === null ? '—' : `${p > 0 ? '+' : ''}${p}%`);
+      return {
+        filename: `GitBooks_IncomeExpenses_Compare_${period}.html`,
+        title: `Income & Expenses Comparison — ${periodLabel}`,
+        subtitle: `${subtitle} · vs. ${comparison.previousLabel}`,
+        recordName: 'Income & Expenses Comparison',
+        sections: [
+          {
+            heading: 'Income',
+            headers: ['Account', 'Current', 'Previous', 'Change', '%'],
+            rows: [
+              ...comparison.revenueLines.map((l) => [
+                `${l.code} · ${l.name}`,
+                formatMoney(l.currentCents, currency),
+                formatMoney(l.previousCents, currency),
+                formatMoney(l.deltaCents, currency, true),
+                fmtPct(l.deltaPct),
+              ]),
+              [
+                'Total Income',
+                formatMoney(comparison.totalRevenueCurrentCents, currency),
+                formatMoney(comparison.totalRevenuePreviousCents, currency),
+                formatMoney(comparison.totalRevenueCurrentCents - comparison.totalRevenuePreviousCents, currency, true),
+                '',
+              ],
+            ],
+          },
+          {
+            heading: 'Expenses',
+            headers: ['Account', 'Current', 'Previous', 'Change', '%'],
+            rows: [
+              ...comparison.expenseLines.map((l) => [
+                `${l.code} · ${l.name}`,
+                formatMoney(l.currentCents, currency),
+                formatMoney(l.previousCents, currency),
+                formatMoney(l.deltaCents, currency, true),
+                fmtPct(l.deltaPct),
+              ]),
+              [
+                'Total Expenses',
+                formatMoney(comparison.totalExpenseCurrentCents, currency),
+                formatMoney(comparison.totalExpensePreviousCents, currency),
+                formatMoney(comparison.totalExpenseCurrentCents - comparison.totalExpensePreviousCents, currency, true),
+                '',
+              ],
+            ],
+          },
+          {
+            heading: 'Summary',
+            headers: ['Item', 'Current', 'Previous', 'Change', '%'],
+            rows: [
+              [
+                'Net Profit / Loss',
+                formatMoney(comparison.netIncomeCurrentCents, currency, true),
+                formatMoney(comparison.netIncomePreviousCents, currency, true),
+                formatMoney(comparison.netIncomeDeltaCents, currency, true),
+                fmtPct(comparison.netIncomeDeltaPct),
+              ],
+            ],
+          },
+        ],
+      };
+    }
     return {
       filename: `GitBooks_IncomeExpenses_${period}.html`,
       title: `Income & Expenses — ${periodLabel}`,

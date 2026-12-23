@@ -6,29 +6,41 @@ import {
   buildFixedAssetSaleLines,
   buildInventorySaleLines,
   buildInventoryUseLines,
+  buildPayableCreateLines,
+  buildPayablePaymentLines,
   buildReceivableCreateLines,
   buildReceivablePaymentLines,
   buildReversalEntry,
   buildRollingPeriods,
+  computeAgingReport,
   computeAuditChecksum,
   computeBalanceSheet,
   computeBudgetProgress,
   computeCashFlowStatement,
   computeClientReceivableBalances,
   computeFixedAssetSummary,
+  computeIncomeComparison,
   computeIncomeStatement,
   computeInventorySummary,
   computeMonthlyDepreciationBatch,
+  computePayableSummary,
   computeRealTimeCashOutflowCents,
   computeReceivableSummary,
   computeTrialBalance,
+  computeVendorPayableBalances,
+  extractPayableActivity,
   extractReceivableActivity,
+  findPayablePaymentRollback,
   findReceivablePaymentRollback,
+  findUnappliedVoidedPayableRollbacks,
   findUnappliedVoidedPaymentRollbacks,
   formatMoney,
   getCurrentPeriod,
   getDateForPeriodAndDay,
   getDefaultDateForPeriod,
+  getPeriodBounds,
+  getYtdBounds,
+  isPayableOverdue,
   isReceivableOverdue,
   runAutoReconciliation,
   shiftPeriod,
@@ -49,6 +61,7 @@ import type {
   FixedAsset,
   InventoryItem,
   JournalEntry,
+  PayableItem,
   ReceivableItem,
   ReconciliationItem,
 } from './types';
@@ -1260,6 +1273,412 @@ test('findUnappliedVoidedPaymentRollbacks recovers balances from previously void
     accounts,
   });
   assert.equal(emptyAfter.length, 0);
+});
+
+test('cost center filtering scopes Income Statement, Cash Flow, and Budgets including unassigned', () => {
+  const accounts = createCleanAccounts('test-user');
+  const entries: JournalEntry[] = [
+    {
+      id: 'je-cc-1',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-2001',
+      date: '2026-12-02',
+      period: '2026-12',
+      memo: 'Main branch sale',
+      reference: 'M-1',
+      source: 'quick_income',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 1000000,
+      costCenterId: 'cc-main',
+      lines: [
+        { accountId: 'acc-1020', accountCode: '1020', accountName: 'Bank Checking', debitCents: 1000000, creditCents: 0, memo: '' },
+        { accountId: 'acc-4020', accountCode: '4020', accountName: 'Other Income', debitCents: 0, creditCents: 1000000, memo: '' },
+      ],
+    },
+    {
+      id: 'je-cc-2',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-2002',
+      date: '2026-12-03',
+      period: '2026-12',
+      memo: 'Branch B rent',
+      reference: 'B-1',
+      source: 'quick_expense',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 300000,
+      costCenterId: 'cc-b',
+      lines: [
+        { accountId: 'acc-5010', accountCode: '5010', accountName: 'Rent & Housing', debitCents: 300000, creditCents: 0, memo: '' },
+        { accountId: 'acc-1020', accountCode: '1020', accountName: 'Bank Checking', debitCents: 0, creditCents: 300000, memo: '' },
+      ],
+    },
+    {
+      id: 'je-cc-3',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-2003',
+      date: '2026-12-04',
+      period: '2026-12',
+      memo: 'Unassigned groceries',
+      reference: 'U-1',
+      source: 'quick_expense',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 150000,
+      lines: [
+        { accountId: 'acc-5020', accountCode: '5020', accountName: 'Food & Groceries', debitCents: 150000, creditCents: 0, memo: '' },
+        { accountId: 'acc-1020', accountCode: '1020', accountName: 'Bank Checking', debitCents: 0, creditCents: 150000, memo: '' },
+      ],
+    },
+  ];
+
+  const mainPnl = computeIncomeStatement(accounts, entries, '2026-12', { costCenterId: 'cc-main' });
+  assert.equal(mainPnl.totalRevenueCents, 1000000);
+  assert.equal(mainPnl.totalExpenseCents, 0);
+
+  const branchBPnl = computeIncomeStatement(accounts, entries, '2026-12', { costCenterId: 'cc-b' });
+  assert.equal(branchBPnl.totalRevenueCents, 0);
+  assert.equal(branchBPnl.totalExpenseCents, 300000);
+
+  const unassignedPnl = computeIncomeStatement(accounts, entries, '2026-12', {
+    costCenterId: '__unassigned__',
+  });
+  assert.equal(unassignedPnl.totalExpenseCents, 150000);
+
+  const mainCf = computeCashFlowStatement(accounts, entries, '2026-12', { costCenterId: 'cc-main' });
+  assert.equal(mainCf.operatingCents, 1000000);
+
+  const budgets: Budget[] = [
+    {
+      id: 'b-main',
+      ownerId: 'test-user',
+      period: '2026-12',
+      accountId: 'acc-5010',
+      accountCode: '5010',
+      accountName: 'Rent & Housing',
+      limitCents: 500000,
+      alertThresholdPct: 80,
+      costCenterId: 'cc-b',
+    },
+    {
+      id: 'b-none',
+      ownerId: 'test-user',
+      period: '2026-12',
+      accountId: 'acc-5020',
+      accountCode: '5020',
+      accountName: 'Food & Groceries',
+      limitCents: 400000,
+      alertThresholdPct: 80,
+    },
+  ];
+
+  const onlyBranchB = computeBudgetProgress(budgets, accounts, entries, '2026-12', {
+    costCenterId: 'cc-b',
+  });
+  assert.equal(onlyBranchB.length, 1);
+  assert.equal(onlyBranchB[0].actualCents, 300000);
+
+  const onlyUnassigned = computeBudgetProgress(budgets, accounts, entries, '2026-12', {
+    costCenterId: '__unassigned__',
+  });
+  assert.equal(onlyUnassigned.length, 1);
+  assert.equal(onlyUnassigned[0].actualCents, 150000);
+});
+
+test('payables summary, vendor grouping, void rollback, and recovery match books cleanly', () => {
+  const accounts = createCleanAccounts('test-user');
+  const bankAcc = accounts.find((a) => a.code === '1020')!;
+  const expAcc = accounts.find((a) => a.code === '5030')!;
+  const apAcc = accounts.find((a) => a.code === '2100')!;
+  const loanAcc = accounts.find((a) => a.code === '2200')!;
+
+  const payables: PayableItem[] = [
+    {
+      id: 'ap-1',
+      ownerId: 'test-user',
+      vendorName: 'Meralco Supply',
+      description: 'December electric bill',
+      issueDate: '2026-12-01',
+      dueDate: '2026-12-10',
+      amountCents: 500000,
+      paidCents: 200000,
+      status: 'partial',
+      notes: '',
+      liabilityAccountCode: '2100',
+    },
+    {
+      id: 'ap-2',
+      ownerId: 'test-user',
+      vendorName: 'meralco supply',
+      description: 'Warehouse meter',
+      issueDate: '2026-12-05',
+      dueDate: '2026-12-28',
+      amountCents: 150000,
+      paidCents: 0,
+      status: 'unpaid',
+      notes: '',
+      liabilityAccountCode: '2100',
+    },
+    {
+      id: 'ap-3',
+      ownerId: 'test-user',
+      vendorName: 'BDO Loan',
+      description: 'Short-term cash loan',
+      issueDate: '2026-12-02',
+      dueDate: '2027-01-15',
+      amountCents: 1000000,
+      paidCents: 1000000,
+      status: 'paid',
+      notes: '',
+      liabilityAccountCode: '2200',
+    },
+  ];
+
+  assert.equal(isPayableOverdue(payables[0], '2026-12-15'), true);
+  assert.equal(isPayableOverdue(payables[1], '2026-12-15'), false);
+  assert.equal(isPayableOverdue(payables[2], '2026-12-15'), false);
+
+  const summary = computePayableSummary(payables, '2026-12-15');
+  assert.equal(summary.totalBilledCents, 1650000);
+  assert.equal(summary.totalPaidCents, 1200000);
+  assert.equal(summary.totalOutstandingCents, 450000);
+  assert.equal(summary.openCount, 2);
+  assert.equal(summary.overdueCount, 1);
+  assert.equal(summary.vendorCount, 1);
+
+  const byVendor = computeVendorPayableBalances(payables, '2026-12-15');
+  assert.equal(byVendor.length, 2);
+  assert.equal(byVendor[0].remainingCents, 450000);
+  assert.equal(byVendor[0].earliestDueDate, '2026-12-10');
+
+  const billLines = buildPayableCreateLines({
+    vendorName: 'Meralco Supply',
+    description: 'December electric bill',
+    amountCents: 500000,
+    debitAcc: expAcc,
+    payableAcc: apAcc,
+  });
+  assert.equal(validateJournalEntryLines(billLines, accounts, 'PHP').valid, true);
+
+  const loanLines = buildPayableCreateLines({
+    vendorName: 'BDO Loan',
+    description: 'Working capital loan',
+    amountCents: 1000000,
+    debitAcc: bankAcc,
+    payableAcc: loanAcc,
+  });
+  assert.equal(validateJournalEntryLines(loanLines, accounts, 'PHP').valid, true);
+
+  const payLines = buildPayablePaymentLines({
+    vendorName: 'Meralco Supply',
+    description: 'December electric bill',
+    paymentCents: 200000,
+    payableAcc: apAcc,
+    paymentAcc: bankAcc,
+  });
+  assert.equal(validateJournalEntryLines(payLines, accounts, 'PHP').valid, true);
+
+  const entries: JournalEntry[] = [
+    {
+      id: 'je-ap-bill',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-3001',
+      date: '2026-12-01',
+      period: '2026-12',
+      memo: 'Payable: Meralco Supply — December electric bill',
+      reference: 'AP-MERALCO',
+      source: 'payable',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 500000,
+      lines: billLines,
+    },
+    {
+      id: 'je-ap-loan',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-3002',
+      date: '2026-12-02',
+      period: '2026-12',
+      memo: 'Payable: BDO Loan — Working capital loan',
+      reference: 'AP-BDO',
+      source: 'payable',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 1000000,
+      lines: loanLines,
+    },
+    {
+      id: 'je-ap-pay-ap-1--abc123',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2026-3003',
+      date: '2026-12-08',
+      period: '2026-12',
+      memo: 'Paid payable to Meralco Supply: December electric bill',
+      reference: 'APPAY-MERALCO',
+      source: 'payable_payment',
+      status: 'voided',
+      reconciled: false,
+      totalCents: 200000,
+      lines: payLines,
+    },
+  ];
+
+  const activity = extractPayableActivity(entries, accounts);
+  assert.equal(activity.length, 2);
+  assert.equal(activity[0].kind, 'loan');
+  assert.equal(activity[1].kind, 'bill');
+
+  const rb = findPayablePaymentRollback({
+    entry: entries[2],
+    payables,
+    accounts,
+  });
+  assert.ok(rb);
+  assert.equal(rb.payableId, 'ap-1');
+  assert.equal(rb.rollbackCents, 200000);
+  assert.equal(rb.nextPaidCents, 0);
+  assert.equal(rb.nextStatus, 'unpaid');
+
+  const recoveryPayables: PayableItem[] = [
+    { ...payables[0], amountCents: 500000, paidCents: 200000, status: 'partial' },
+  ];
+  const recoveryEntries: JournalEntry[] = [entries[0], entries[2]];
+  const unapplied = findUnappliedVoidedPayableRollbacks({
+    entries: recoveryEntries,
+    payables: recoveryPayables,
+    accounts,
+  });
+  assert.equal(unapplied.length, 1);
+  assert.equal(unapplied[0].payableId, 'ap-1');
+  assert.equal(unapplied[0].rollbackCents, 200000);
+});
+
+test('aging report classifies current, 1-30, 31-60, 61-90, and 90+ overdue buckets accurately', () => {
+  const receivables: ReceivableItem[] = [
+    { id: 'r0', ownerId: 'u', clientName: 'C0', description: 'Future', issueDate: '2026-12-01', dueDate: '2026-12-25', amountCents: 10000, paidCents: 0, status: 'unpaid', notes: '' },
+    { id: 'r1', ownerId: 'u', clientName: 'C1', description: '15d late', issueDate: '2026-11-01', dueDate: '2026-12-01', amountCents: 20000, paidCents: 0, status: 'unpaid', notes: '' },
+    { id: 'r2', ownerId: 'u', clientName: 'C2', description: '45d late', issueDate: '2026-10-01', dueDate: '2026-11-01', amountCents: 30000, paidCents: 0, status: 'unpaid', notes: '' },
+    { id: 'r3', ownerId: 'u', clientName: 'C3', description: '75d late', issueDate: '2026-09-01', dueDate: '2026-10-02', amountCents: 40000, paidCents: 0, status: 'unpaid', notes: '' },
+    { id: 'r4', ownerId: 'u', clientName: 'C4', description: '100d late', issueDate: '2026-08-01', dueDate: '2026-09-07', amountCents: 50000, paidCents: 10000, status: 'partial', notes: '' },
+    { id: 'r5', ownerId: 'u', clientName: 'C5', description: 'Paid', issueDate: '2026-08-01', dueDate: '2026-08-15', amountCents: 99999, paidCents: 99999, status: 'paid', notes: '' },
+  ];
+  const payables: PayableItem[] = [
+    { id: 'p1', ownerId: 'u', vendorName: 'V1', description: '10d late', issueDate: '2026-11-20', dueDate: '2026-12-06', amountCents: 25000, paidCents: 5000, status: 'partial', notes: '' },
+  ];
+
+  const report = computeAgingReport(receivables, payables, '2026-12-16');
+  assert.equal(report.receivables.currentCents, 10000);
+  assert.equal(report.receivables.days1To30Cents, 20000);
+  assert.equal(report.receivables.days31To60Cents, 30000);
+  assert.equal(report.receivables.days61To90Cents, 40000);
+  assert.equal(report.receivables.days90PlusCents, 40000);
+  assert.equal(report.receivables.totalCents, 140000);
+  assert.equal(report.receivables.rows[0].id, 'r4');
+
+  assert.equal(report.payables.days1To30Cents, 20000);
+  assert.equal(report.payables.totalCents, 20000);
+});
+
+test('date-range bounds and income comparison compute YTD, deltas, and percentages', () => {
+  assert.deepEqual(getPeriodBounds('2026-12'), { startDate: '2026-12-01', endDate: '2026-12-31' });
+  assert.deepEqual(getPeriodBounds('2028-02'), { startDate: '2028-02-01', endDate: '2028-02-29' });
+  assert.deepEqual(getYtdBounds('2026-12'), { startDate: '2026-01-01', endDate: '2026-12-31' });
+
+  const accounts = createCleanAccounts('test-user');
+  const entries: JournalEntry[] = [
+    {
+      id: 'je-nov',
+      ownerId: 'test-user',
+      entryNumber: 'JE-1',
+      date: '2026-11-10',
+      period: '2026-11',
+      memo: 'Nov salary',
+      reference: '',
+      source: 'quick_income',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 4000000,
+      lines: [
+        { accountId: 'acc-1020', accountCode: '1020', accountName: 'Bank Checking', debitCents: 4000000, creditCents: 0, memo: '' },
+        { accountId: 'acc-4010', accountCode: '4010', accountName: 'Salary & Wages', debitCents: 0, creditCents: 4000000, memo: '' },
+      ],
+    },
+    {
+      id: 'je-dec',
+      ownerId: 'test-user',
+      entryNumber: 'JE-2',
+      date: '2026-12-10',
+      period: '2026-12',
+      memo: 'Dec salary',
+      reference: '',
+      source: 'quick_income',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 5000000,
+      lines: [
+        { accountId: 'acc-1020', accountCode: '1020', accountName: 'Bank Checking', debitCents: 5000000, creditCents: 0, memo: '' },
+        { accountId: 'acc-4010', accountCode: '4010', accountName: 'Salary & Wages', debitCents: 0, creditCents: 5000000, memo: '' },
+      ],
+    },
+    {
+      id: 'je-dec-exp',
+      ownerId: 'test-user',
+      entryNumber: 'JE-3',
+      date: '2026-12-12',
+      period: '2026-12',
+      memo: 'Dec rent',
+      reference: '',
+      source: 'quick_expense',
+      status: 'posted',
+      reconciled: false,
+      totalCents: 1000000,
+      lines: [
+        { accountId: 'acc-5010', accountCode: '5010', accountName: 'Rent & Housing', debitCents: 1000000, creditCents: 0, memo: '' },
+        { accountId: 'acc-1020', accountCode: '1020', accountName: 'Bank Checking', debitCents: 0, creditCents: 1000000, memo: '' },
+      ],
+    },
+  ];
+
+  const dec = computeIncomeStatement(accounts, entries, '2026-12');
+  const nov = computeIncomeStatement(accounts, entries, '2026-11');
+  const cmp = computeIncomeComparison(dec, nov);
+
+  assert.equal(cmp.revenueLines[0].deltaCents, 1000000);
+  assert.equal(cmp.revenueLines[0].deltaPct, 25);
+  assert.equal(cmp.expenseLines[0].previousCents, 0);
+  assert.equal(cmp.expenseLines[0].deltaPct, null);
+  assert.equal(cmp.netIncomeDeltaCents, 0);
+  assert.equal(cmp.netIncomeDeltaPct, 0);
+
+  const ytd = computeIncomeStatement(accounts, entries, '2026-12', getYtdBounds('2026-12'));
+  assert.equal(ytd.totalRevenueCents, 9000000);
+  assert.equal(ytd.totalExpenseCents, 1000000);
+});
+
+test('syncHelpers backup and unsynced summary include costCenters, payables, contacts, and entryTemplates', () => {
+  const ws = createFreshWorkspace('user-a');
+  ws.costCenters = [{ id: 'cc-1', ownerId: 'user-a', code: 'MAIN', name: 'Main Branch', kind: 'branch', isActive: true, notes: '' }];
+  ws.payables = [{ id: 'ap-1', ownerId: 'user-a', vendorName: 'Acme', description: 'Supplies', issueDate: '2026-12-01', dueDate: '2026-12-15', amountCents: 100000, paidCents: 0, status: 'unpaid', notes: '' }];
+  ws.contacts = [{ id: 'ct-1', ownerId: 'user-a', name: 'Acme', kind: 'supplier', phone: '0917', email: '', address: '', paymentTerms: 'Net 15', notes: '' }];
+  ws.entryTemplates = [{ id: 'tpl-1', ownerId: 'user-a', name: 'Monthly Rent', mode: 'quick_expense', memo: 'Rent', amountCents: 1500000, categoryAccountId: 'acc-5010', paymentAccountId: 'acc-1020', costCenterId: '', reference: '' }];
+
+  const summary = summarizeUnsyncedLocalData(ws);
+  assert.equal(summary.costCenterCount, 1);
+  assert.equal(summary.payableCount, 1);
+  assert.equal(summary.contactCount, 1);
+  assert.equal(summary.entryTemplateCount, 1);
+  assert.equal(summary.totalCount, 4);
+
+  const payload = buildWorkspaceBackupPayload(ws);
+  const restored = parseWorkspaceBackupJson(JSON.stringify(payload), 'user-b');
+  assert.equal(restored.ok, true);
+  if (restored.ok) {
+    assert.equal(restored.workspace.costCenters?.[0]?.ownerId, 'user-b');
+    assert.equal(restored.workspace.payables?.[0]?.ownerId, 'user-b');
+    assert.equal(restored.workspace.contacts?.[0]?.ownerId, 'user-b');
+    assert.equal(restored.workspace.entryTemplates?.[0]?.ownerId, 'user-b');
+  }
 });
 
 

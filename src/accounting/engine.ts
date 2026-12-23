@@ -1,6 +1,10 @@
 import type {
   Account,
   AccountType,
+  AgingBucketKey,
+  AgingReport,
+  AgingRow,
+  AgingSummary,
   AuditLogEntry,
   BalanceSheetReport,
   Budget,
@@ -9,12 +13,18 @@ import type {
   ClientReceivableBalance,
   CurrencyCode,
   FixedAsset,
+  IncomeComparisonLine,
+  IncomeComparisonReport,
   IncomeStatementReport,
   InventoryItem,
   JournalEntry,
   JournalLine,
   MonthlyTrendPoint,
   NormalBalance,
+  PayableActivityRow,
+  PayableItem,
+  PayableStatus,
+  PayableSummary,
   ReceivableActivityRow,
   ReceivableItem,
   ReceivableStatus,
@@ -24,6 +34,7 @@ import type {
   StatementLine,
   TrialBalanceReport,
   TrialBalanceRow,
+  VendorPayableBalance,
 } from './types';
 
 const CURRENCY_SYMBOLS: Record<CurrencyCode, string> = {
@@ -180,18 +191,38 @@ export function validateJournalEntryLines(
 export function computeTrialBalance(
   accounts: Account[],
   entries: JournalEntry[],
-  options?: { upToPeriod?: string; onlyPeriod?: string; excludeClosing?: boolean },
+  options?: {
+    upToPeriod?: string;
+    onlyPeriod?: string;
+    startDate?: string;
+    endDate?: string;
+    upToDate?: string;
+    excludeClosing?: boolean;
+    costCenterId?: string;
+  },
 ): TrialBalanceReport {
   const debitSums = new Map<string, number>();
   const creditSums = new Map<string, number>();
+  const filterCC = options?.costCenterId?.trim() || '';
 
   for (const entry of entries) {
     if (entry.status !== 'posted') continue;
     if (options?.excludeClosing && entry.source === 'closing') continue;
     if (options?.upToPeriod && entry.period > options.upToPeriod) continue;
     if (options?.onlyPeriod && entry.period !== options.onlyPeriod) continue;
+    if (options?.upToDate && entry.date > options.upToDate) continue;
+    if (options?.startDate && entry.date < options.startDate) continue;
+    if (options?.endDate && entry.date > options.endDate) continue;
 
     for (const line of entry.lines) {
+      if (filterCC) {
+        const lineCC = line.costCenterId || entry.costCenterId || '';
+        if (filterCC === '__unassigned__') {
+          if (lineCC) continue;
+        } else if (lineCC !== filterCC) {
+          continue;
+        }
+      }
       debitSums.set(line.accountId, (debitSums.get(line.accountId) ?? 0) + line.debitCents);
       creditSums.set(line.accountId, (creditSums.get(line.accountId) ?? 0) + line.creditCents);
     }
@@ -245,10 +276,14 @@ export function computeIncomeStatement(
   accounts: Account[],
   entries: JournalEntry[],
   period: string,
+  options?: { costCenterId?: string; startDate?: string; endDate?: string; label?: string },
 ): IncomeStatementReport {
   const tb = computeTrialBalance(accounts, entries, {
-    onlyPeriod: period,
+    onlyPeriod: options?.startDate || options?.endDate ? undefined : period,
+    startDate: options?.startDate,
+    endDate: options?.endDate,
     excludeClosing: true,
+    costCenterId: options?.costCenterId,
   });
 
   const accMap = new Map(accounts.map((a) => [a.id, a]));
@@ -286,7 +321,7 @@ export function computeIncomeStatement(
     totalRevenueCents > 0 ? Math.round((netIncomeCents / totalRevenueCents) * 1000) / 10 : 0;
 
   return {
-    period,
+    period: options?.label ?? period,
     revenueLines,
     expenseLines,
     totalRevenueCents,
@@ -300,9 +335,13 @@ export function computeBalanceSheet(
   accounts: Account[],
   entries: JournalEntry[],
   upToPeriod: string,
+  options?: { upToDate?: string },
 ): BalanceSheetReport {
-  // Cumulative trial balance including all posted entries up to period (including closing entries if closed)
-  const tb = computeTrialBalance(accounts, entries, { upToPeriod });
+  // Cumulative trial balance including all posted entries up to period/date (including closing entries if closed)
+  const tb = computeTrialBalance(accounts, entries, {
+    upToPeriod: options?.upToDate ? undefined : upToPeriod,
+    upToDate: options?.upToDate,
+  });
   const accMap = new Map(accounts.map((a) => [a.id, a]));
 
   const assetLines: StatementLine[] = [];
@@ -372,9 +411,12 @@ export function computeCashFlowStatement(
   accounts: Account[],
   entries: JournalEntry[],
   period: string,
+  options?: { startDate?: string; endDate?: string; label?: string; costCenterId?: string },
 ): CashFlowReport {
   const cashAccountIds = new Set(accounts.filter((a) => a.isCash).map((a) => a.id));
   const accMap = new Map(accounts.map((a) => [a.id, a]));
+  const filterCC = options?.costCenterId?.trim() || '';
+  const hasRange = Boolean(options?.startDate && options?.endDate);
 
   let beginningCashCents = 0;
   let operatingCents = 0;
@@ -387,7 +429,14 @@ export function computeCashFlowStatement(
     let entryCashDelta = 0;
     const counterTypes = new Set<AccountType>();
     let hasFixedOrLongTermAsset = false;
+    let matchesCC = !filterCC;
+
     for (const line of entry.lines) {
+      const lineCC = line.costCenterId || entry.costCenterId || '';
+      if (filterCC) {
+        if (filterCC === '__unassigned__' && !lineCC) matchesCC = true;
+        else if (lineCC === filterCC) matchesCC = true;
+      }
       if (cashAccountIds.has(line.accountId)) {
         entryCashDelta += line.debitCents - line.creditCents;
       } else {
@@ -401,15 +450,19 @@ export function computeCashFlowStatement(
       }
     }
 
-    if (entryCashDelta === 0) continue;
+    if (entryCashDelta === 0 || !matchesCC) continue;
 
-    if (entry.period < period) {
+    const isBefore = hasRange ? entry.date < options!.startDate! : entry.period < period;
+    const isIn = hasRange
+      ? entry.date >= options!.startDate! && entry.date <= options!.endDate!
+      : entry.period === period;
+
+    if (isBefore) {
       beginningCashCents += entryCashDelta;
-    } else if (entry.period === period) {
+    } else if (isIn) {
       if (counterTypes.has('equity')) {
         financingCents += entryCashDelta;
       } else if (hasFixedOrLongTermAsset) {
-        // Non-inventory fixed asset purchase/sale (e.g., 1500 Fixed Assets & Equipment)
         investingCents += entryCashDelta;
       } else {
         operatingCents += entryCashDelta;
@@ -421,7 +474,7 @@ export function computeCashFlowStatement(
   const endingCashCents = beginningCashCents + netCashChangeCents;
 
   return {
-    period,
+    period: options?.label ?? period,
     operatingCents,
     investingCents,
     financingCents,
@@ -468,10 +521,11 @@ export function computeBudgetProgress(
   accounts: Account[],
   entries: JournalEntry[],
   period: string,
-  options?: { cashOutflowOnly?: boolean },
+  options?: { cashOutflowOnly?: boolean; costCenterId?: string },
 ): BudgetProgress[] {
   const cashAccountIds = new Set(accounts.filter((a) => a.isCash).map((a) => a.id));
   const accMap = new Map(accounts.map((a) => [a.id, a]));
+  const filterCC = options?.costCenterId?.trim() || '';
 
   const netDebitByAccount = new Map<string, number>();
   const cashBackedByAccount = new Map<string, number>();
@@ -488,6 +542,14 @@ export function computeBudgetProgress(
     );
 
     for (const line of entry.lines) {
+      if (filterCC) {
+        const lineCC = line.costCenterId || entry.costCenterId || '';
+        if (filterCC === '__unassigned__') {
+          if (lineCC) continue;
+        } else if (lineCC !== filterCC) {
+          continue;
+        }
+      }
       const delta = line.debitCents - line.creditCents;
       netDebitByAccount.set(line.accountId, (netDebitByAccount.get(line.accountId) ?? 0) + delta);
 
@@ -500,8 +562,6 @@ export function computeBudgetProgress(
 
       const acc = accMap.get(line.accountId);
       if (acc?.type === 'liability') {
-        // For Credit Cards, Loans, and Bills Payable, real-time budget outflow tracks payments made (debits),
-        // not new charges (credits). Reversals subtract any reversed payment credit.
         const paymentDelta =
           entry.source === 'reversal' ? -line.creditCents : line.debitCents;
         liabilityPaymentsByAccount.set(
@@ -513,7 +573,14 @@ export function computeBudgetProgress(
   }
 
   return budgets
-    .filter((b) => b.period === period)
+    .filter((b) => {
+      if (b.period !== period) return false;
+      if (filterCC) {
+        if (filterCC === '__unassigned__') return !b.costCenterId;
+        return b.costCenterId === filterCC;
+      }
+      return true;
+    })
     .map((budget) => {
       const acc = accMap.get(budget.accountId);
       const accountType: AccountType = acc?.type ?? 'expense';
@@ -1599,6 +1666,577 @@ export function findUnappliedVoidedPaymentRollbacks(params: {
 
   return Array.from(accumulated.values());
 }
+
+// ============================================================
+// Feature 2: Payables (Who You Owe) Helpers
+// ============================================================
+
+export function isPayableOverdue(item: PayableItem, asOfDate: string = getTodayIsoDate()): boolean {
+  const remaining = Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0));
+  if (remaining <= 0 || item.status === 'paid') return false;
+  if (!item.dueDate) return false;
+  return item.dueDate < asOfDate;
+}
+
+export function computePayableSummary(
+  items: PayableItem[],
+  asOfDate: string = getTodayIsoDate(),
+): PayableSummary {
+  let totalBilledCents = 0;
+  let totalPaidCents = 0;
+  let totalOutstandingCents = 0;
+  let openCount = 0;
+  let overdueCount = 0;
+  const openVendors = new Set<string>();
+
+  for (const item of items) {
+    const amount = Math.max(0, item.amountCents ?? 0);
+    const paid = Math.max(0, Math.min(amount, item.paidCents ?? 0));
+    const remaining = Math.max(0, amount - paid);
+
+    totalBilledCents += amount;
+    totalPaidCents += paid;
+    totalOutstandingCents += remaining;
+
+    if (remaining > 0 && item.status !== 'paid') {
+      openCount += 1;
+      const key = item.vendorName.trim().toLowerCase();
+      if (key) openVendors.add(key);
+      if (isPayableOverdue(item, asOfDate)) {
+        overdueCount += 1;
+      }
+    }
+  }
+
+  return {
+    totalBilledCents,
+    totalPaidCents,
+    totalOutstandingCents,
+    openCount,
+    overdueCount,
+    vendorCount: openVendors.size,
+  };
+}
+
+export function computeVendorPayableBalances(
+  items: PayableItem[],
+  asOfDate: string = getTodayIsoDate(),
+): VendorPayableBalance[] {
+  const grouped = new Map<string, VendorPayableBalance>();
+
+  for (const item of items) {
+    const display = item.vendorName.trim() || 'Unnamed Vendor';
+    const key = display.toLowerCase();
+    const amount = Math.max(0, item.amountCents ?? 0);
+    const paid = Math.max(0, Math.min(amount, item.paidCents ?? 0));
+    const remaining = Math.max(0, amount - paid);
+    const isOpen = remaining > 0 && item.status !== 'paid';
+    const isOverdue = isPayableOverdue(item, asOfDate);
+
+    const existing = grouped.get(key);
+    if (!existing) {
+      grouped.set(key, {
+        vendorKey: key,
+        vendorName: display,
+        totalBilledCents: amount,
+        totalPaidCents: paid,
+        remainingCents: remaining,
+        itemCount: 1,
+        openCount: isOpen ? 1 : 0,
+        overdueCount: isOverdue ? 1 : 0,
+        earliestDueDate: isOpen && item.dueDate ? item.dueDate : '',
+      });
+    } else {
+      existing.totalBilledCents += amount;
+      existing.totalPaidCents += paid;
+      existing.remainingCents += remaining;
+      existing.itemCount += 1;
+      if (isOpen) existing.openCount += 1;
+      if (isOverdue) existing.overdueCount += 1;
+      if (isOpen && item.dueDate && (!existing.earliestDueDate || item.dueDate < existing.earliestDueDate)) {
+        existing.earliestDueDate = item.dueDate;
+      }
+    }
+  }
+
+  return Array.from(grouped.values()).sort((a, b) => {
+    if (b.remainingCents !== a.remainingCents) return b.remainingCents - a.remainingCents;
+    return a.vendorName.localeCompare(b.vendorName);
+  });
+}
+
+export function buildPayableCreateLines(params: {
+  vendorName: string;
+  description: string;
+  amountCents: number;
+  debitAcc: Account;
+  payableAcc: Account;
+}): JournalLine[] {
+  const { vendorName, description, amountCents, debitAcc, payableAcc } = params;
+  if (amountCents <= 0) return [];
+  const label = `${vendorName.trim()}: ${description.trim()}`.slice(0, 120);
+  return [
+    {
+      accountId: debitAcc.id,
+      accountCode: debitAcc.code,
+      accountName: debitAcc.name,
+      debitCents: amountCents,
+      creditCents: 0,
+      memo: label,
+    },
+    {
+      accountId: payableAcc.id,
+      accountCode: payableAcc.code,
+      accountName: payableAcc.name,
+      debitCents: 0,
+      creditCents: amountCents,
+      memo: `Owed to ${label}`.slice(0, 120),
+    },
+  ];
+}
+
+export function buildPayablePaymentLines(params: {
+  vendorName: string;
+  description: string;
+  paymentCents: number;
+  payableAcc: Account;
+  paymentAcc: Account;
+}): JournalLine[] {
+  const { vendorName, description, paymentCents, payableAcc, paymentAcc } = params;
+  if (paymentCents <= 0) return [];
+  const label = `${vendorName.trim()}: ${description.trim()}`.slice(0, 120);
+  return [
+    {
+      accountId: payableAcc.id,
+      accountCode: payableAcc.code,
+      accountName: payableAcc.name,
+      debitCents: paymentCents,
+      creditCents: 0,
+      memo: `Paid ${label}`.slice(0, 120),
+    },
+    {
+      accountId: paymentAcc.id,
+      accountCode: paymentAcc.code,
+      accountName: paymentAcc.name,
+      debitCents: 0,
+      creditCents: paymentCents,
+      memo: `Payment to ${vendorName.trim()}`.slice(0, 120),
+    },
+  ];
+}
+
+function extractVendorLabelFromEntry(entry: JournalEntry): string {
+  const payMatch = /^Paid payable to ([^:]+):/i.exec(entry.memo);
+  if (payMatch?.[1]) return payMatch[1].trim();
+  const addMatch = /^Payable:\s*([^—]+)—/i.exec(entry.memo);
+  if (addMatch?.[1]) return addMatch[1].trim();
+  if (entry.reference.startsWith('APPAY-') || entry.reference.startsWith('AP-')) {
+    return entry.reference.replace(/^(APPAY-|AP-)/, '').trim();
+  }
+  return '';
+}
+
+export function extractPayableActivity(
+  entries: JournalEntry[],
+  accounts: Account[],
+): PayableActivityRow[] {
+  const accMap = new Map(accounts.map((a) => [a.id, a]));
+  const payableIds = new Set(
+    accounts.filter((a) => a.code === '2100' || a.code === '2200').map((a) => a.id),
+  );
+  if (payableIds.size === 0) return [];
+
+  const rows: PayableActivityRow[] = [];
+  for (const entry of entries) {
+    if (entry.status !== 'posted') continue;
+    const apLine = entry.lines.find((l) => payableIds.has(l.accountId));
+    if (!apLine) continue;
+
+    const otherLines = entry.lines.filter((l) => !payableIds.has(l.accountId));
+    const primaryOther = otherLines[0];
+    const otherAcc = primaryOther ? accMap.get(primaryOther.accountId) : undefined;
+    const counterAccountLabel = otherAcc
+      ? `${otherAcc.code} · ${otherAcc.name}`
+      : primaryOther
+      ? `${primaryOther.accountCode} · ${primaryOther.accountName}`
+      : 'Other Account';
+
+    const vendorLabel = extractVendorLabelFromEntry(entry);
+
+    if (apLine.debitCents > 0) {
+      rows.push({
+        entryId: entry.id,
+        entryNumber: entry.entryNumber,
+        date: entry.date,
+        kind: 'payment',
+        vendorLabel,
+        memo: entry.memo,
+        counterAccountLabel,
+        amountCents: apLine.debitCents,
+      });
+    } else if (apLine.creditCents > 0) {
+      const isLoan = Boolean(otherAcc?.isCash);
+      rows.push({
+        entryId: entry.id,
+        entryNumber: entry.entryNumber,
+        date: entry.date,
+        kind: isLoan ? 'loan' : 'bill',
+        vendorLabel,
+        memo: entry.memo,
+        counterAccountLabel,
+        amountCents: apLine.creditCents,
+      });
+    }
+  }
+
+  return rows.sort((a, b) => {
+    if (b.date !== a.date) return b.date.localeCompare(a.date);
+    return b.entryNumber.localeCompare(a.entryNumber);
+  });
+}
+
+export interface PayablePaymentRollback {
+  payableId: string;
+  vendorName: string;
+  description: string;
+  rollbackCents: number;
+  nextPaidCents: number;
+  nextStatus: PayableStatus;
+}
+
+export function parsePayableIdFromPaymentEntryId(entryId: string): string | null {
+  if (!entryId.startsWith('je-ap-pay-')) return null;
+  const rest = entryId.slice('je-ap-pay-'.length);
+  const sepIdx = rest.indexOf('--');
+  if (sepIdx <= 0) return null;
+  const id = rest.slice(0, sepIdx).trim();
+  return id || null;
+}
+
+export function findPayablePaymentRollback(params: {
+  entry: JournalEntry;
+  payables: PayableItem[];
+  accounts: Account[];
+}): PayablePaymentRollback | null {
+  const { entry, payables, accounts } = params;
+  if (!payables.length) return null;
+
+  const isPaymentEntry =
+    entry.source === 'payable' ||
+    entry.source === 'payable_payment' ||
+    entry.id.startsWith('je-ap-pay-') ||
+    /^Paid payable to /i.test(entry.memo);
+  if (!isPaymentEntry) return null;
+
+  const payableIds = new Set(
+    accounts.filter((a) => a.code === '2100' || a.code === '2200').map((a) => a.id),
+  );
+  const debitLine = entry.lines.find(
+    (l) =>
+      l.debitCents > 0 &&
+      (payableIds.has(l.accountId) || l.accountCode === '2100' || l.accountCode === '2200'),
+  );
+  const paymentCents = debitLine?.debitCents ?? 0;
+  if (paymentCents <= 0) return null;
+
+  const linkedId = parsePayableIdFromPaymentEntryId(entry.id);
+  let target: PayableItem | undefined = linkedId
+    ? payables.find((p) => p.id === linkedId)
+    : undefined;
+
+  if (!target) {
+    const entryMemoLower = entry.memo.trim().toLowerCase();
+    const matches = payables.filter((p) => {
+      if ((p.paidCents ?? 0) <= 0) return false;
+      const vendor = p.vendorName.trim().toLowerCase();
+      const desc = p.description.trim().toLowerCase();
+      return vendor && desc && entryMemoLower.startsWith(`paid payable to ${vendor}: ${desc}`);
+    });
+    if (matches.length > 0) {
+      target = matches.find((p) => (p.paidCents ?? 0) >= paymentCents) ?? matches[0];
+    }
+  }
+
+  if (!target) return null;
+  const currentPaid = Math.max(0, target.paidCents ?? 0);
+  const rollbackCents = Math.min(currentPaid, paymentCents);
+  if (rollbackCents <= 0) return null;
+
+  const nextPaidCents = Math.max(0, currentPaid - rollbackCents);
+  const nextStatus: PayableStatus =
+    nextPaidCents >= target.amountCents
+      ? 'paid'
+      : nextPaidCents > 0
+      ? 'partial'
+      : 'unpaid';
+
+  return {
+    payableId: target.id,
+    vendorName: target.vendorName,
+    description: target.description,
+    rollbackCents,
+    nextPaidCents,
+    nextStatus,
+  };
+}
+
+export function findUnappliedVoidedPayableRollbacks(params: {
+  entries: JournalEntry[];
+  payables: PayableItem[];
+  accounts: Account[];
+}): PayablePaymentRollback[] {
+  const { entries, payables, accounts } = params;
+  if (!payables.length) return [];
+
+  const payableIds = new Set(
+    accounts.filter((a) => a.code === '2100' || a.code === '2200').map((a) => a.id),
+  );
+  let ledgerPayableCents = 0;
+  for (const entry of entries) {
+    if (entry.status !== 'posted') continue;
+    for (const line of entry.lines) {
+      if (payableIds.has(line.accountId) || line.accountCode === '2100' || line.accountCode === '2200') {
+        ledgerPayableCents += line.creditCents - line.debitCents;
+      }
+    }
+  }
+
+  const listOutstandingCents = payables.reduce(
+    (sum, item) => sum + Math.max(0, (item.amountCents ?? 0) - (item.paidCents ?? 0)),
+    0,
+  );
+  const diffCents = listOutstandingCents - ledgerPayableCents;
+  if (diffCents >= 0) return [];
+
+  let remainingGap = -diffCents;
+  const working = payables.map((p) => ({ ...p }));
+  const accumulated = new Map<string, PayablePaymentRollback>();
+
+  const voidedEntries = entries
+    .filter((e) => e.status === 'voided')
+    .sort((a, b) => b.date.localeCompare(a.date) || b.entryNumber.localeCompare(a.entryNumber));
+
+  for (const entry of voidedEntries) {
+    if (remainingGap <= 0) break;
+    const rollback = findPayablePaymentRollback({
+      entry,
+      payables: working,
+      accounts,
+    });
+    if (!rollback || rollback.rollbackCents > remainingGap) continue;
+
+    const target = working.find((p) => p.id === rollback.payableId);
+    if (!target) continue;
+    target.paidCents = rollback.nextPaidCents;
+    target.status = rollback.nextStatus;
+    remainingGap -= rollback.rollbackCents;
+
+    const existing = accumulated.get(rollback.payableId);
+    accumulated.set(rollback.payableId, {
+      payableId: rollback.payableId,
+      vendorName: rollback.vendorName,
+      description: rollback.description,
+      rollbackCents: (existing?.rollbackCents ?? 0) + rollback.rollbackCents,
+      nextPaidCents: rollback.nextPaidCents,
+      nextStatus: rollback.nextStatus,
+    });
+  }
+
+  return Array.from(accumulated.values());
+}
+
+// ============================================================
+// Feature 4: Aging Report (Overdue Breakdown for AR & AP)
+// ============================================================
+
+function diffCalendarDays(laterIso: string, earlierIso: string): number {
+  const [y1, m1, d1] = laterIso.split('-').map(Number);
+  const [y2, m2, d2] = earlierIso.split('-').map(Number);
+  const t1 = Date.UTC(y1, (m1 || 1) - 1, d1 || 1);
+  const t2 = Date.UTC(y2, (m2 || 1) - 1, d2 || 1);
+  return Math.floor((t1 - t2) / 86_400_000);
+}
+
+function classifyAgingBucket(daysOverdue: number): AgingBucketKey {
+  if (daysOverdue <= 0) return 'current';
+  if (daysOverdue <= 30) return 'days_1_30';
+  if (daysOverdue <= 60) return 'days_31_60';
+  if (daysOverdue <= 90) return 'days_61_90';
+  return 'days_90_plus';
+}
+
+function buildAgingSummary(
+  items: Array<{ id: string; partyName: string; description: string; issueDate: string; dueDate: string; remainingCents: number }>,
+  asOfDate: string,
+): AgingSummary {
+  let currentCents = 0;
+  let days1To30Cents = 0;
+  let days31To60Cents = 0;
+  let days61To90Cents = 0;
+  let days90PlusCents = 0;
+  const rows: AgingRow[] = [];
+
+  for (const item of items) {
+    if (item.remainingCents <= 0) continue;
+    const refDate = item.dueDate || '';
+    const daysOverdue = refDate ? Math.max(0, diffCalendarDays(asOfDate, refDate)) : 0;
+    const bucket = classifyAgingBucket(daysOverdue);
+
+    if (bucket === 'current') currentCents += item.remainingCents;
+    else if (bucket === 'days_1_30') days1To30Cents += item.remainingCents;
+    else if (bucket === 'days_31_60') days31To60Cents += item.remainingCents;
+    else if (bucket === 'days_61_90') days61To90Cents += item.remainingCents;
+    else days90PlusCents += item.remainingCents;
+
+    rows.push({
+      id: item.id,
+      partyName: item.partyName,
+      description: item.description,
+      issueDate: item.issueDate,
+      dueDate: item.dueDate,
+      remainingCents: item.remainingCents,
+      daysOverdue,
+      bucket,
+    });
+  }
+
+  rows.sort((a, b) => b.daysOverdue - a.daysOverdue || b.remainingCents - a.remainingCents);
+
+  return {
+    currentCents,
+    days1To30Cents,
+    days31To60Cents,
+    days61To90Cents,
+    days90PlusCents,
+    totalCents: currentCents + days1To30Cents + days31To60Cents + days61To90Cents + days90PlusCents,
+    rows,
+  };
+}
+
+export function computeAgingReport(
+  receivables: ReceivableItem[],
+  payables: PayableItem[],
+  asOfDate: string = getTodayIsoDate(),
+): AgingReport {
+  const openAr = receivables
+    .filter((r) => r.status !== 'paid')
+    .map((r) => ({
+      id: r.id,
+      partyName: r.clientName,
+      description: r.description,
+      issueDate: r.issueDate,
+      dueDate: r.dueDate,
+      remainingCents: Math.max(0, (r.amountCents ?? 0) - (r.paidCents ?? 0)),
+    }))
+    .filter((r) => r.remainingCents > 0);
+
+  const openAp = payables
+    .filter((p) => p.status !== 'paid')
+    .map((p) => ({
+      id: p.id,
+      partyName: p.vendorName,
+      description: p.description,
+      issueDate: p.issueDate,
+      dueDate: p.dueDate,
+      remainingCents: Math.max(0, (p.amountCents ?? 0) - (p.paidCents ?? 0)),
+    }))
+    .filter((p) => p.remainingCents > 0);
+
+  return {
+    asOfDate,
+    receivables: buildAgingSummary(openAr, asOfDate),
+    payables: buildAgingSummary(openAp, asOfDate),
+  };
+}
+
+// ============================================================
+// Feature 5: Date-Range Helpers & Income Comparison
+// ============================================================
+
+export function getPeriodBounds(period: string): { startDate: string; endDate: string } {
+  const [yStr, mStr] = period.split('-');
+  const year = Number(yStr) || new Date().getFullYear();
+  const month = Number(mStr) || 1;
+  const lastDay = new Date(year, month, 0).getDate();
+  const mm = String(month).padStart(2, '0');
+  return {
+    startDate: `${year}-${mm}-01`,
+    endDate: `${year}-${mm}-${String(lastDay).padStart(2, '0')}`,
+  };
+}
+
+export function getYtdBounds(period: string): { startDate: string; endDate: string } {
+  const year = period.slice(0, 4);
+  const { endDate } = getPeriodBounds(period);
+  return {
+    startDate: `${year}-01-01`,
+    endDate,
+  };
+}
+
+function calcDeltaPct(currentCents: number, previousCents: number): number | null {
+  if (previousCents === 0) return currentCents === 0 ? 0 : null;
+  return Math.round(((currentCents - previousCents) / Math.abs(previousCents)) * 1000) / 10;
+}
+
+function mergeComparisonLines(
+  currentLines: StatementLine[],
+  previousLines: StatementLine[],
+): IncomeComparisonLine[] {
+  const map = new Map<string, IncomeComparisonLine>();
+  for (const line of currentLines) {
+    map.set(line.accountId, {
+      accountId: line.accountId,
+      code: line.code,
+      name: line.name,
+      currentCents: line.amountCents,
+      previousCents: 0,
+      deltaCents: line.amountCents,
+      deltaPct: null,
+    });
+  }
+  for (const line of previousLines) {
+    const existing = map.get(line.accountId);
+    if (existing) {
+      existing.previousCents = line.amountCents;
+      existing.deltaCents = existing.currentCents - line.amountCents;
+      existing.deltaPct = calcDeltaPct(existing.currentCents, line.amountCents);
+    } else {
+      map.set(line.accountId, {
+        accountId: line.accountId,
+        code: line.code,
+        name: line.name,
+        currentCents: 0,
+        previousCents: line.amountCents,
+        deltaCents: -line.amountCents,
+        deltaPct: calcDeltaPct(0, line.amountCents),
+      });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.code.localeCompare(b.code));
+}
+
+export function computeIncomeComparison(
+  current: IncomeStatementReport,
+  previous: IncomeStatementReport,
+): IncomeComparisonReport {
+  const netDelta = current.netIncomeCents - previous.netIncomeCents;
+  return {
+    currentLabel: current.period,
+    previousLabel: previous.period,
+    revenueLines: mergeComparisonLines(current.revenueLines, previous.revenueLines),
+    expenseLines: mergeComparisonLines(current.expenseLines, previous.expenseLines),
+    totalRevenueCurrentCents: current.totalRevenueCents,
+    totalRevenuePreviousCents: previous.totalRevenueCents,
+    totalExpenseCurrentCents: current.totalExpenseCents,
+    totalExpensePreviousCents: previous.totalExpenseCents,
+    netIncomeCurrentCents: current.netIncomeCents,
+    netIncomePreviousCents: previous.netIncomeCents,
+    netIncomeDeltaCents: netDelta,
+    netIncomeDeltaPct: calcDeltaPct(current.netIncomeCents, previous.netIncomeCents),
+  };
+}
+
 
 
 

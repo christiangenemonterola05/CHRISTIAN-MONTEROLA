@@ -48,5 +48,9 @@ export function createFreshWorkspace(ownerId = 'local-workspace'): WorkspaceStat
     inventoryItems: [],
     recurringBills: [],
     receivables: [],
+    costCenters: [],
+    payables: [],
+    contacts: [],
+    entryTemplates: [],
   };
 }

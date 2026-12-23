@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildStatementHtmlDocument, buildStatementReportSpec } from './exportReports';
 import type {
+  AgingReport,
   BalanceSheetReport,
   CashFlowReport,
+  IncomeComparisonReport,
   IncomeStatementReport,
   TrialBalanceReport,
 } from '../accounting/types';
@@ -168,3 +170,89 @@ test('buildStatementHtmlDocument escapes content and includes print media rules 
   assert.match(html, /GitBooks Financial Report/);
   assert.match(html, /Cash Moving In and Out/);
 });
+
+test('buildStatementReportSpec exports Aging Report and Income Comparison cleanly', () => {
+  const aging: AgingReport = {
+    asOfDate: '2026-12-16',
+    receivables: {
+      currentCents: 10000,
+      days1To30Cents: 20000,
+      days31To60Cents: 0,
+      days61To90Cents: 0,
+      days90PlusCents: 0,
+      totalCents: 30000,
+      rows: [
+        {
+          id: 'r1',
+          partyName: 'Maria Santos',
+          description: 'Invoice',
+          issueDate: '2026-11-15',
+          dueDate: '2026-12-01',
+          remainingCents: 20000,
+          daysOverdue: 15,
+          bucket: 'days_1_30',
+        },
+      ],
+    },
+    payables: {
+      currentCents: 0,
+      days1To30Cents: 0,
+      days31To60Cents: 50000,
+      days61To90Cents: 0,
+      days90PlusCents: 0,
+      totalCents: 50000,
+      rows: [],
+    },
+  };
+
+  const agingSpec = buildStatementReportSpec({
+    tab: 'aging',
+    period: '2026-12',
+    currency: 'PHP',
+    isPeriodClosed: false,
+    pnl,
+    balanceSheet,
+    trialBalance,
+    cashFlow,
+    aging,
+  });
+  assert.equal(agingSpec.filename, 'GitBooks_AgingReport_2026-12-16.html');
+  assert.deepEqual(
+    agingSpec.sections.map((s) => s.heading),
+    ['Summary by Overdue Bucket', 'Open Receivables (Who Owes You)', 'Open Payables (Who You Owe)'],
+  );
+
+  const comparison: IncomeComparisonReport = {
+    currentLabel: 'Dec 2026',
+    previousLabel: 'Nov 2026',
+    revenueLines: [
+      { accountId: 'r1', code: '4010', name: 'Salary', currentCents: 5000000, previousCents: 4000000, deltaCents: 1000000, deltaPct: 25 },
+    ],
+    expenseLines: [],
+    totalRevenueCurrentCents: 5000000,
+    totalRevenuePreviousCents: 4000000,
+    totalExpenseCurrentCents: 1200000,
+    totalExpensePreviousCents: 1000000,
+    netIncomeCurrentCents: 3800000,
+    netIncomePreviousCents: 3000000,
+    netIncomeDeltaCents: 800000,
+    netIncomeDeltaPct: 26.7,
+  };
+
+  const cmpSpec = buildStatementReportSpec({
+    tab: 'pnl',
+    period: '2026-12',
+    rangeLabel: 'Dec 2026',
+    costCenterLabel: 'MAIN · Main Branch',
+    currency: 'PHP',
+    isPeriodClosed: false,
+    pnl,
+    balanceSheet,
+    trialBalance,
+    cashFlow,
+    comparison,
+  });
+  assert.match(cmpSpec.subtitle, /Cost Center: MAIN · Main Branch/);
+  assert.equal(cmpSpec.sections[0].headers.includes('Change'), true);
+});
+

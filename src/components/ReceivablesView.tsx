@@ -23,6 +23,7 @@ import {
 } from '../accounting/engine';
 import type {
   Account,
+  ContactItem,
   CurrencyCode,
   JournalEntry,
   ReceivableActivityKind,
@@ -38,6 +39,7 @@ interface ReceivablesViewProps {
   journalEntries: JournalEntry[];
   trialBalance: TrialBalanceReport;
   receivables: ReceivableItem[];
+  contacts?: ContactItem[];
   onAddReceivable: (input: {
     clientName: string;
     description: string;
@@ -75,6 +77,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   journalEntries,
   trialBalance,
   receivables,
+  contacts = [],
   onAddReceivable,
   onRecordPayment,
   onDeleteReceivable,
@@ -170,6 +173,28 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   const [creditAccountId, setCreditAccountId] = useState('');
   const [syncOffsetId, setSyncOffsetId] = useState(syncOffsetAccounts[0]?.id ?? '');
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const customerContacts = useMemo(
+    () => contacts.filter((c) => c.kind === 'customer' || c.kind === 'both'),
+    [contacts],
+  );
+
+  const clientSuggestions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of customerContacts) {
+      map.set(c.name.trim().toLowerCase(), c.name.trim());
+    }
+    for (const cb of clientBalances) {
+      if (!map.has(cb.clientKey)) map.set(cb.clientKey, cb.clientName);
+    }
+    return [...map.values()].sort((a, b) => a.localeCompare(b));
+  }, [customerContacts, clientBalances]);
+
+  const matchedContact = useMemo(() => {
+    const key = clientName.trim().toLowerCase();
+    if (!key) return null;
+    return customerContacts.find((c) => c.name.trim().toLowerCase() === key) ?? null;
+  }, [clientName, customerContacts]);
 
   const modeAccounts = useMemo(() => {
     if (entryMode === 'lent') return cashAccounts;
@@ -574,8 +599,8 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
           </div>
 
           <datalist id="receivable-client-suggestions">
-            {clientBalances.map((client) => (
-              <option key={client.clientKey} value={client.clientName} />
+            {clientSuggestions.map((name) => (
+              <option key={name} value={name} />
             ))}
           </datalist>
 
@@ -594,6 +619,13 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
               placeholder="e.g. Maria Santos"
               className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
             />
+            {matchedContact && (matchedContact.phone || matchedContact.paymentTerms) && (
+              <div className="text-[11px] text-[#6E7681] mt-1 font-mono">
+                Saved contact
+                {matchedContact.paymentTerms ? ` · ${matchedContact.paymentTerms}` : ''}
+                {matchedContact.phone ? ` · ${matchedContact.phone}` : ''}
+              </div>
+            )}
           </div>
 
           <div>

@@ -124,9 +124,13 @@
           "type": "string",
           "maxLength": 300
         },
+        "costCenterId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "source": {
           "type": "string",
-          "enum": ["manual", "quick_expense", "quick_income", "payable_payment", "asset_purchase", "depreciation", "inventory_adjust", "receivable", "reconciliation", "closing", "reversal"],
+          "enum": ["manual", "quick_expense", "quick_income", "payable", "payable_payment", "asset_purchase", "depreciation", "inventory_adjust", "receivable", "reconciliation", "closing", "reversal"],
           "maxLength": 24
         },
         "status": {
@@ -188,6 +192,10 @@
         },
         "alertThresholdPct": {
           "type": "integer"
+        },
+        "costCenterId": {
+          "type": "string",
+          "maxLength": 128
         },
         "createdAt": {
           "type": "string",
@@ -544,6 +552,208 @@
         }
       },
       "required": ["ownerId", "clientName", "description", "issueDate", "dueDate", "amountCents", "paidCents", "status", "notes", "createdAt", "updatedAt"]
+    },
+    "CostCenter": {
+      "title": "CostCenter",
+      "description": "Branch, department, or project tag for segmenting transactions, budgets, and reports.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["branch", "department", "project", "other"],
+          "maxLength": 16
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "code", "name", "kind", "isActive", "notes", "createdAt", "updatedAt"]
+    },
+    "Payable": {
+      "title": "Payable",
+      "description": "Individual supplier bill, credit purchase, or loan balance owed by the user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "vendorName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "issueDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "amountCents": {
+          "type": "integer"
+        },
+        "paidCents": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["unpaid", "partial", "paid"],
+          "maxLength": 12
+        },
+        "liabilityAccountCode": {
+          "type": "string",
+          "enum": ["2100", "2200"],
+          "maxLength": 4
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "vendorName", "description", "issueDate", "dueDate", "amountCents", "paidCents", "status", "notes", "createdAt", "updatedAt"]
+    },
+    "Contact": {
+      "title": "Contact",
+      "description": "Saved customer or supplier directory entry reused across receivables, payables, and entries.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["customer", "supplier", "both"],
+          "maxLength": 16
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "paymentTerms": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "kind", "phone", "email", "address", "paymentTerms", "notes", "createdAt", "updatedAt"]
+    },
+    "EntryTemplate": {
+      "title": "EntryTemplate",
+      "description": "Reusable quick-entry template for frequent transactions.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["quick_expense", "quick_income", "payable_payment"],
+          "maxLength": 24
+        },
+        "memo": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "amountCents": {
+          "type": "integer"
+        },
+        "categoryAccountId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "paymentAccountId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "costCenterId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reference": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "mode", "memo", "amountCents", "categoryAccountId", "paymentAccountId", "costCenterId", "reference", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -590,6 +800,22 @@
     "/users/{userId}/receivables/{receivableId}": {
       "schema": { "$ref": "#/entities/Receivable" },
       "description": "User-scoped customer and personal receivables balances."
+    },
+    "/users/{userId}/costCenters/{costCenterId}": {
+      "schema": { "$ref": "#/entities/CostCenter" },
+      "description": "User-scoped branches, departments, and project cost centers."
+    },
+    "/users/{userId}/payables/{payableId}": {
+      "schema": { "$ref": "#/entities/Payable" },
+      "description": "User-scoped supplier bills and borrowed loan balances."
+    },
+    "/users/{userId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/Contact" },
+      "description": "User-scoped customer and supplier contacts directory."
+    },
+    "/users/{userId}/entryTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/EntryTemplate" },
+      "description": "User-scoped reusable quick-entry transaction templates."
     }
   }
 }

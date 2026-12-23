@@ -16,7 +16,7 @@ test('firestore.rules uses rules_version 2 and default-deny catch-all', () => {
 
 test('every blueprint collection has a dedicated match block and validation helper', () => {
   const paths = Object.keys(blueprint.firestore);
-  assert.equal(paths.length, 11);
+  assert.equal(paths.length, 15);
   for (const collectionPath of paths) {
     const segment = collectionPath.split('/').slice(-2, -1)[0];
     assert.ok(rules.includes(`match /${segment}/`) || rules.includes(`match /users/{userId}`), `Missing match for ${collectionPath}`);
@@ -54,6 +54,11 @@ test('fixedAssets, inventoryItems, recurringBills, and receivables enforce stric
   assert.match(rules, /match\s+\/inventoryItems\/\{itemId\}[\s\S]*?isValidInventoryItem/);
   assert.match(rules, /match\s+\/recurringBills\/\{billId\}[\s\S]*?isValidRecurringBill/);
   assert.match(rules, /match\s+\/receivables\/\{receivableId\}[\s\S]*?isValidReceivable/);
-  assert.match(rules, /data\.source in \['manual'.*'depreciation'.*'receivable'/);
+  assert.match(rules, /match\s+\/costCenters\/\{costCenterId\}[\s\S]*?isValidCostCenter/);
+  assert.match(rules, /match\s+\/payables\/\{payableId\}[\s\S]*?isValidPayable/);
+  assert.match(rules, /match\s+\/contacts\/\{contactId\}[\s\S]*?isValidContact/);
+  assert.match(rules, /match\s+\/entryTemplates\/\{templateId\}[\s\S]*?isValidEntryTemplate/);
+  assert.match(rules, /data\.source in \['manual'.*'payable'.*'depreciation'.*'receivable'/);
+  assert.match(rules, /isValidOptionalId\(data\.costCenterId\)/);
 });
 

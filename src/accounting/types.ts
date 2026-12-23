@@ -24,6 +24,7 @@ export interface JournalLine {
   debitCents: number;
   creditCents: number;
   memo: string;
+  costCenterId?: string;
 }
 
 export type JournalSource =
@@ -31,6 +32,7 @@ export type JournalSource =
   | 'quick_expense'
   | 'quick_income'
   | 'payable_payment'
+  | 'payable'
   | 'asset_purchase'
   | 'depreciation'
   | 'inventory_adjust'
@@ -55,6 +57,7 @@ export interface JournalEntry {
   reconciled: boolean;
   totalCents: number;
   lines: JournalLine[];
+  costCenterId?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -68,6 +71,7 @@ export interface Budget {
   accountName: string;
   limitCents: number;
   alertThresholdPct: number;
+  costCenterId?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -211,6 +215,165 @@ export interface ReceivableActivityRow {
   amountCents: number;
 }
 
+// Feature 1: Cost Centers
+export type CostCenterKind = 'branch' | 'department' | 'project' | 'other';
+
+export interface CostCenter {
+  id: string;
+  ownerId: string;
+  code: string;
+  name: string;
+  kind: CostCenterKind;
+  isActive: boolean;
+  notes: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+// Feature 2: Payables (Who You Owe)
+export type PayableStatus = 'unpaid' | 'partial' | 'paid';
+
+export interface PayableItem {
+  id: string;
+  ownerId: string;
+  vendorName: string;
+  description: string;
+  issueDate: string; // YYYY-MM-DD
+  dueDate: string; // '' or YYYY-MM-DD
+  amountCents: number;
+  paidCents: number;
+  status: PayableStatus;
+  notes: string;
+  liabilityAccountCode?: string; // '2100' Bills Payable (default) or '2200' Loans Payable
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface PayableSummary {
+  totalBilledCents: number;
+  totalPaidCents: number;
+  totalOutstandingCents: number;
+  openCount: number;
+  overdueCount: number;
+  vendorCount: number;
+}
+
+export interface VendorPayableBalance {
+  vendorKey: string;
+  vendorName: string;
+  totalBilledCents: number;
+  totalPaidCents: number;
+  remainingCents: number;
+  itemCount: number;
+  openCount: number;
+  overdueCount: number;
+  earliestDueDate: string;
+}
+
+export type PayableActivityKind = 'payment' | 'loan' | 'bill';
+
+export interface PayableActivityRow {
+  entryId: string;
+  entryNumber: string;
+  date: string;
+  kind: PayableActivityKind;
+  vendorLabel: string;
+  memo: string;
+  counterAccountLabel: string;
+  amountCents: number;
+}
+
+// Feature 6: Customer & Supplier Directory (Contacts)
+export type ContactKind = 'customer' | 'supplier' | 'both';
+
+export interface ContactItem {
+  id: string;
+  ownerId: string;
+  name: string;
+  kind: ContactKind;
+  phone: string;
+  email: string;
+  address: string;
+  paymentTerms: string;
+  notes: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+// Feature 8: Quick Entry Templates
+export type EntryTemplateMode = 'quick_expense' | 'quick_income' | 'payable_payment';
+
+export interface EntryTemplate {
+  id: string;
+  ownerId: string;
+  name: string;
+  mode: EntryTemplateMode;
+  memo: string;
+  amountCents: number;
+  categoryAccountId: string;
+  paymentAccountId: string;
+  costCenterId: string;
+  reference: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+// Feature 4: Aging Report
+export type AgingBucketKey = 'current' | 'days_1_30' | 'days_31_60' | 'days_61_90' | 'days_90_plus';
+
+export interface AgingRow {
+  id: string;
+  partyName: string;
+  description: string;
+  issueDate: string;
+  dueDate: string;
+  remainingCents: number;
+  daysOverdue: number;
+  bucket: AgingBucketKey;
+}
+
+export interface AgingSummary {
+  currentCents: number;
+  days1To30Cents: number;
+  days31To60Cents: number;
+  days61To90Cents: number;
+  days90PlusCents: number;
+  totalCents: number;
+  rows: AgingRow[];
+}
+
+export interface AgingReport {
+  asOfDate: string;
+  receivables: AgingSummary;
+  payables: AgingSummary;
+}
+
+// Feature 5: Income Comparison Report
+export interface IncomeComparisonLine {
+  accountId: string;
+  code: string;
+  name: string;
+  currentCents: number;
+  previousCents: number;
+  deltaCents: number;
+  deltaPct: number | null;
+}
+
+export interface IncomeComparisonReport {
+  currentLabel: string;
+  previousLabel: string;
+  revenueLines: IncomeComparisonLine[];
+  expenseLines: IncomeComparisonLine[];
+  totalRevenueCurrentCents: number;
+  totalRevenuePreviousCents: number;
+  totalExpenseCurrentCents: number;
+  totalExpensePreviousCents: number;
+  netIncomeCurrentCents: number;
+  netIncomePreviousCents: number;
+  netIncomeDeltaCents: number;
+  netIncomeDeltaPct: number | null;
+}
+
 export interface TrialBalanceRow {
   accountId: string;
   code: string;
@@ -310,4 +473,8 @@ export interface WorkspaceState {
   inventoryItems: InventoryItem[];
   recurringBills?: RecurringBill[];
   receivables?: ReceivableItem[];
+  costCenters?: CostCenter[];
+  payables?: PayableItem[];
+  contacts?: ContactItem[];
+  entryTemplates?: EntryTemplate[];
 }

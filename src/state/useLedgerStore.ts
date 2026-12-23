@@ -22,11 +22,15 @@ import {
   buildFixedAssetSaleLines,
   buildInventorySaleLines,
   buildInventoryUseLines,
+  buildPayableCreateLines,
+  buildPayablePaymentLines,
   buildReceivableCreateLines,
   buildReceivablePaymentLines,
   computeAuditChecksum,
   computeMonthlyDepreciationBatch,
+  findPayablePaymentRollback,
   findReceivablePaymentRollback,
+  findUnappliedVoidedPayableRollbacks,
   findUnappliedVoidedPaymentRollbacks,
   formatMoney,
   getDateForPeriodAndDay,
@@ -49,13 +53,20 @@ import type {
   AuditLogEntry,
   Budget,
   ClosedPeriod,
+  ContactItem,
+  ContactKind,
+  CostCenter,
+  CostCenterKind,
   CurrencyCode,
+  EntryTemplate,
+  EntryTemplateMode,
   FixedAsset,
   FixedAssetStatus,
   InventoryItem,
   JournalEntry,
   JournalLine,
   JournalStatus,
+  PayableItem,
   ReceivableItem,
   ReconciliationItem,
   RecurringBill,
@@ -103,6 +114,10 @@ function loadLocalWorkspace(): WorkspaceState {
           inventoryItems: Array.isArray(parsed.inventoryItems) ? parsed.inventoryItems : [],
           recurringBills: Array.isArray(parsed.recurringBills) ? parsed.recurringBills : [],
           receivables: Array.isArray(parsed.receivables) ? parsed.receivables : [],
+          costCenters: Array.isArray(parsed.costCenters) ? parsed.costCenters : [],
+          payables: Array.isArray(parsed.payables) ? parsed.payables : [],
+          contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
+          entryTemplates: Array.isArray(parsed.entryTemplates) ? parsed.entryTemplates : [],
         };
       }
     }
@@ -141,6 +156,10 @@ const EMPTY_LOCAL_SUMMARY: LocalSyncSummary = {
   inventoryCount: 0,
   recurringBillCount: 0,
   receivableCount: 0,
+  costCenterCount: 0,
+  payableCount: 0,
+  contactCount: 0,
+  entryTemplateCount: 0,
   customAccountCount: 0,
   totalCount: 0,
 };
@@ -284,6 +303,7 @@ export function useLedgerStore() {
             memo: (entry.memo || 'Entry').slice(0, 240),
             reference: (entry.reference || '').slice(0, 64),
             receiptNote: (entry.receiptNote || '').slice(0, 300),
+            ...(entry.costCenterId ? { costCenterId: toSafeFirestoreId(entry.costCenterId, '') } : {}),
             source: entry.source,
             status: entry.status,
             reconciled: Boolean(entry.reconciled),
@@ -295,6 +315,7 @@ export function useLedgerStore() {
               debitCents: Math.max(0, Math.round(l.debitCents)),
               creditCents: Math.max(0, Math.round(l.creditCents)),
               memo: (l.memo || '').slice(0, 120),
+              ...(l.costCenterId ? { costCenterId: toSafeFirestoreId(l.costCenterId, '') } : {}),
             })),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -313,6 +334,7 @@ export function useLedgerStore() {
             accountName: (bud.accountName || 'Budget').slice(0, 80),
             limitCents: Math.max(0, Math.round(bud.limitCents)),
             alertThresholdPct: Math.min(100, Math.max(10, Math.round(bud.alertThresholdPct))),
+            ...(bud.costCenterId ? { costCenterId: toSafeFirestoreId(bud.costCenterId, '') } : {}),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           }),
@@ -432,6 +454,86 @@ export function useLedgerStore() {
             paidCents,
             status,
             notes: (rec.notes || '').slice(0, 200),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const cc of local.costCenters ?? []) {
+        const id = toSafeFirestoreId(cc.id, 'cc');
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'costCenters', id), {
+            ownerId: uid,
+            code: (cc.code || 'CC').slice(0, 16),
+            name: (cc.name || 'Cost Center').slice(0, 80),
+            kind: cc.kind,
+            isActive: Boolean(cc.isActive),
+            notes: (cc.notes || '').slice(0, 200),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const pay of local.payables ?? []) {
+        if (pay.amountCents <= 0) continue;
+        const id = toSafeFirestoreId(pay.id, 'ap');
+        const amountCents = Math.max(1, Math.round(pay.amountCents));
+        const paidCents = Math.min(amountCents, Math.max(0, Math.round(pay.paidCents || 0)));
+        const status = paidCents >= amountCents ? 'paid' : paidCents > 0 ? 'partial' : 'unpaid';
+        const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(pay.dueDate) ? pay.dueDate : '';
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'payables', id), {
+            ownerId: uid,
+            vendorName: (pay.vendorName || 'Supplier').slice(0, 100),
+            description: (pay.description || 'Payable').slice(0, 160),
+            issueDate: /^\d{4}-\d{2}-\d{2}$/.test(pay.issueDate)
+              ? pay.issueDate
+              : new Date().toISOString().slice(0, 10),
+            dueDate,
+            amountCents,
+            paidCents,
+            status,
+            liabilityAccountCode: pay.liabilityAccountCode === '2200' ? '2200' : '2100',
+            notes: (pay.notes || '').slice(0, 200),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const contact of local.contacts ?? []) {
+        const id = toSafeFirestoreId(contact.id, 'ct');
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'contacts', id), {
+            ownerId: uid,
+            name: (contact.name || 'Contact').slice(0, 100),
+            kind: contact.kind,
+            phone: (contact.phone || '').slice(0, 40),
+            email: (contact.email || '').slice(0, 160),
+            address: (contact.address || '').slice(0, 200),
+            paymentTerms: (contact.paymentTerms || '').slice(0, 60),
+            notes: (contact.notes || '').slice(0, 200),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const tpl of local.entryTemplates ?? []) {
+        const id = toSafeFirestoreId(tpl.id, 'tpl');
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'entryTemplates', id), {
+            ownerId: uid,
+            name: (tpl.name || 'Template').slice(0, 80),
+            mode: tpl.mode,
+            memo: (tpl.memo || '').slice(0, 240),
+            amountCents: Math.max(0, Math.round(tpl.amountCents || 0)),
+            categoryAccountId: (tpl.categoryAccountId || '').slice(0, 128),
+            paymentAccountId: (tpl.paymentAccountId || '').slice(0, 128),
+            costCenterId: tpl.costCenterId ? toSafeFirestoreId(tpl.costCenterId, '') : '',
+            reference: (tpl.reference || '').slice(0, 64),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           }),
@@ -658,6 +760,18 @@ export function useLedgerStore() {
       subscribeSubcollection<ReceivableItem>('receivables', 'issueDate', 'desc', (receivables) => {
         setWorkspace((prev) => ({ ...prev, receivables }));
       });
+      subscribeSubcollection<CostCenter>('costCenters', 'name', 'asc', (costCenters) => {
+        setWorkspace((prev) => ({ ...prev, costCenters }));
+      });
+      subscribeSubcollection<PayableItem>('payables', 'issueDate', 'desc', (payables) => {
+        setWorkspace((prev) => ({ ...prev, payables }));
+      });
+      subscribeSubcollection<ContactItem>('contacts', 'name', 'asc', (contacts) => {
+        setWorkspace((prev) => ({ ...prev, contacts }));
+      });
+      subscribeSubcollection<EntryTemplate>('entryTemplates', 'name', 'asc', (entryTemplates) => {
+        setWorkspace((prev) => ({ ...prev, entryTemplates }));
+      });
       subscribeSubcollection<AuditLogEntry>('auditLogs', 'sequence', 'asc', (auditLogs) => {
         setWorkspace((prev) => ({ ...prev, auditLogs }));
         setCloudLoading(false);
@@ -762,6 +876,7 @@ export function useLedgerStore() {
       memo: string;
       reference: string;
       receiptNote?: string;
+      costCenterId?: string;
       source: JournalEntry['source'];
       status: JournalStatus;
       lines: JournalLine[];
@@ -789,6 +904,7 @@ export function useLedgerStore() {
       const id = `je-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       const entryNumber = generateEntryNumber(current.journalEntries, period);
       const cleanReceipt = (input.receiptNote ?? '').trim().slice(0, 300);
+      const cleanCostCenterId = (input.costCenterId ?? '').trim();
       const entry: JournalEntry = {
         id,
         ownerId,
@@ -798,6 +914,7 @@ export function useLedgerStore() {
         memo: input.memo.trim().slice(0, 240),
         reference: (input.reference.trim() || entryNumber).slice(0, 64),
         receiptNote: cleanReceipt,
+        ...(cleanCostCenterId ? { costCenterId: cleanCostCenterId } : {}),
         source: input.source,
         status: input.status,
         reconciled: false,
@@ -805,6 +922,7 @@ export function useLedgerStore() {
         lines: input.lines.map((l) => ({
           ...l,
           memo: (l.memo || '').slice(0, 120),
+          ...(l.costCenterId ? { costCenterId: l.costCenterId.trim() } : {}),
         })),
         createdAt: new Date().toISOString(),
       };
@@ -830,11 +948,20 @@ export function useLedgerStore() {
             memo: entry.memo,
             reference: entry.reference,
             receiptNote: entry.receiptNote ?? '',
+            ...(cleanCostCenterId ? { costCenterId: toSafeFirestoreId(cleanCostCenterId, '') } : {}),
             source: entry.source,
             status: entry.status,
             reconciled: entry.reconciled,
             totalCents: entry.totalCents,
-            lines: entry.lines,
+            lines: entry.lines.map((l) => ({
+              accountId: l.accountId,
+              accountCode: l.accountCode,
+              accountName: l.accountName,
+              debitCents: l.debitCents,
+              creditCents: l.creditCents,
+              memo: l.memo,
+              ...(l.costCenterId ? { costCenterId: toSafeFirestoreId(l.costCenterId, '') } : {}),
+            })),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -874,6 +1001,7 @@ export function useLedgerStore() {
       memo: string;
       reference: string;
       receiptNote?: string;
+      costCenterId?: string;
       lines: JournalLine[];
     }): Promise<StoreActionResult> => {
       const current = workspaceRef.current;
@@ -909,9 +1037,15 @@ export function useLedgerStore() {
       const cleanMemo = input.memo.trim().slice(0, 240);
       const cleanRef = (input.reference.trim() || target.entryNumber).slice(0, 64);
       const cleanReceipt = (input.receiptNote ?? '').trim().slice(0, 300);
+      const cleanCostCenterId = (input.costCenterId ?? '').trim();
       const cleanLines = input.lines.map((l) => ({
-        ...l,
+        accountId: l.accountId,
+        accountCode: l.accountCode,
+        accountName: l.accountName,
+        debitCents: l.debitCents,
+        creditCents: l.creditCents,
         memo: (l.memo || '').slice(0, 120),
+        ...(l.costCenterId ? { costCenterId: l.costCenterId.trim() } : {}),
       }));
 
       const auditLog = makeNextAuditLog(
@@ -932,8 +1066,12 @@ export function useLedgerStore() {
             memo: cleanMemo,
             reference: cleanRef,
             receiptNote: cleanReceipt,
+            costCenterId: cleanCostCenterId ? toSafeFirestoreId(cleanCostCenterId, '') : '',
             totalCents: validation.totalDebitCents,
-            lines: cleanLines,
+            lines: cleanLines.map((l) => ({
+              ...l,
+              ...(l.costCenterId ? { costCenterId: toSafeFirestoreId(l.costCenterId, '') } : {}),
+            })),
             updatedAt: serverTimestamp(),
           });
           batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
@@ -964,6 +1102,7 @@ export function useLedgerStore() {
                   memo: cleanMemo,
                   reference: cleanRef,
                   receiptNote: cleanReceipt,
+                  costCenterId: cleanCostCenterId || undefined,
                   totalCents: validation.totalDebitCents,
                   lines: cleanLines,
                 }
@@ -1052,9 +1191,21 @@ export function useLedgerStore() {
         accounts: current.accounts,
       });
 
-      const auditSummary = arRollback
-        ? `Voided ${target.entryNumber} (${formatMoney(target.totalCents, current.baseCurrency)}) and restored ${formatMoney(arRollback.rollbackCents, current.baseCurrency)} balance to "${arRollback.clientName}".`
-        : `Voided ${target.entryNumber} (${formatMoney(target.totalCents, current.baseCurrency)}): ${target.memo}.`;
+      const apRollback = findPayablePaymentRollback({
+        entry: target,
+        payables: current.payables ?? [],
+        accounts: current.accounts,
+      });
+
+      const rollbackMsg = arRollback
+        ? `Voided ${target.entryNumber} and restored ${formatMoney(arRollback.rollbackCents, current.baseCurrency)} balance to "${arRollback.clientName}".`
+        : apRollback
+        ? `Voided ${target.entryNumber} and restored ${formatMoney(apRollback.rollbackCents, current.baseCurrency)} payable balance to "${apRollback.vendorName}".`
+        : undefined;
+
+      const auditSummary =
+        rollbackMsg ??
+        `Voided ${target.entryNumber} (${formatMoney(target.totalCents, current.baseCurrency)}): ${target.memo}.`;
 
       const auditLog = makeNextAuditLog(
         current.auditLogs,
@@ -1076,6 +1227,13 @@ export function useLedgerStore() {
             batch.update(doc(db, 'users', user.uid, 'receivables', arRollback.receivableId), {
               paidCents: arRollback.nextPaidCents,
               status: arRollback.nextStatus,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          if (apRollback) {
+            batch.update(doc(db, 'users', user.uid, 'payables', apRollback.payableId), {
+              paidCents: apRollback.nextPaidCents,
+              status: apRollback.nextStatus,
               updatedAt: serverTimestamp(),
             });
           }
@@ -1112,15 +1270,24 @@ export function useLedgerStore() {
                   : r,
               )
             : prev.receivables,
+          payables: apRollback
+            ? (prev.payables ?? []).map((p) =>
+                p.id === apRollback.payableId
+                  ? {
+                      ...p,
+                      paidCents: apRollback.nextPaidCents,
+                      status: apRollback.nextStatus,
+                    }
+                  : p,
+              )
+            : prev.payables,
           auditLogs: [...prev.auditLogs, auditLog],
         }));
       }
 
       return {
         ok: true,
-        message: arRollback
-          ? `Voided ${target.entryNumber} and restored ${formatMoney(arRollback.rollbackCents, current.baseCurrency)} balance to "${arRollback.clientName}".`
-          : undefined,
+        message: rollbackMsg,
       };
     },
     [user, isPeriodClosed, makeNextAuditLog, commitLocal],
@@ -1336,6 +1503,7 @@ export function useLedgerStore() {
       accountId: string;
       limitCents: number;
       alertThresholdPct: number;
+      costCenterId?: string;
     }): Promise<StoreActionResult> => {
       const current = workspaceRef.current;
       const acc = current.accounts.find((a) => a.id === input.accountId);
@@ -1344,10 +1512,18 @@ export function useLedgerStore() {
         return { ok: false, error: 'Budget limit must be zero or positive.' };
       }
 
+      const cleanCc = (input.costCenterId ?? '').trim();
       const existing = current.budgets.find(
-        (b) => b.period === input.period && b.accountId === input.accountId,
+        (b) =>
+          b.period === input.period &&
+          b.accountId === input.accountId &&
+          (b.costCenterId ?? '') === cleanCc,
       );
-      const id = existing?.id ?? `bud-${input.period}-${acc.code}`;
+      const id =
+        existing?.id ??
+        (cleanCc
+          ? `bud-${input.period}-${acc.code}-${toSafeFirestoreId(cleanCc, 'cc')}`
+          : `bud-${input.period}-${acc.code}`);
       const nextBudget: Budget = {
         id,
         ownerId,
@@ -1357,6 +1533,7 @@ export function useLedgerStore() {
         accountName: acc.name,
         limitCents: input.limitCents,
         alertThresholdPct: Math.min(100, Math.max(10, Math.round(input.alertThresholdPct))),
+        ...(cleanCc ? { costCenterId: cleanCc } : {}),
       };
 
       const auditLog = makeNextAuditLog(
@@ -1386,6 +1563,7 @@ export function useLedgerStore() {
               accountName: nextBudget.accountName,
               limitCents: nextBudget.limitCents,
               alertThresholdPct: nextBudget.alertThresholdPct,
+              ...(cleanCc ? { costCenterId: toSafeFirestoreId(cleanCc, 'cc') } : {}),
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
@@ -3440,6 +3618,10 @@ export function useLedgerStore() {
         'budgets',
         'recurringBills',
         'receivables',
+        'costCenters',
+        'payables',
+        'contacts',
+        'entryTemplates',
         'reconciliationItems',
         'closedPeriods',
         'fixedAssets',
@@ -3553,6 +3735,10 @@ export function useLedgerStore() {
           'budgets',
           'recurringBills',
           'receivables',
+          'costCenters',
+          'payables',
+          'contacts',
+          'entryTemplates',
           'reconciliationItems',
           'closedPeriods',
           'fixedAssets',
@@ -4112,6 +4298,923 @@ export function useLedgerStore() {
     };
   }, [user, makeNextAuditLog, commitLocal]);
 
+  // --- Cost Centers ---
+  const addCostCenter = useCallback(
+    async (input: {
+      code: string;
+      name: string;
+      kind: CostCenterKind;
+      notes?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const cleanCode = input.code.trim().toUpperCase().slice(0, 16);
+      const cleanName = input.name.trim().slice(0, 80);
+      const cleanNotes = (input.notes ?? '').trim().slice(0, 200);
+      if (!cleanCode) return { ok: false, error: 'Please enter a short code (e.g. BR-01).' };
+      if (!cleanName) return { ok: false, error: 'Please enter a cost center name.' };
+      if (
+        (current.costCenters ?? []).some(
+          (c) => c.code.toUpperCase() === cleanCode || c.name.toLowerCase() === cleanName.toLowerCase(),
+        )
+      ) {
+        return { ok: false, error: 'A cost center with that code or name already exists.' };
+      }
+      const id = `cc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const item: CostCenter = {
+        id,
+        ownerId,
+        code: cleanCode,
+        name: cleanName,
+        kind: input.kind,
+        isActive: true,
+        notes: cleanNotes,
+        createdAt: new Date().toISOString(),
+      };
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'ADD_COST_CENTER',
+        'CostCenter',
+        id,
+        `Added cost center ${cleanCode} - ${cleanName} (${input.kind}).`,
+      );
+      if (user) {
+        const path = `users/${user.uid}/costCenters/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'costCenters', id), {
+            ownerId: user.uid,
+            code: item.code,
+            name: item.name,
+            kind: item.kind,
+            isActive: true,
+            notes: item.notes,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          costCenters: [...(prev.costCenters ?? []), item].sort((a, b) => a.name.localeCompare(b.name)),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+      return { ok: true };
+    },
+    [user, ownerId, makeNextAuditLog, commitLocal],
+  );
+
+  const updateCostCenter = useCallback(
+    async (input: {
+      id: string;
+      code: string;
+      name: string;
+      kind: CostCenterKind;
+      notes?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = (current.costCenters ?? []).find((c) => c.id === input.id);
+      if (!target) return { ok: false, error: 'Cost center not found.' };
+      const cleanCode = input.code.trim().toUpperCase().slice(0, 16);
+      const cleanName = input.name.trim().slice(0, 80);
+      const cleanNotes = (input.notes ?? '').trim().slice(0, 200);
+      if (!cleanCode || !cleanName) return { ok: false, error: 'Code and name are required.' };
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'UPDATE_COST_CENTER',
+        'CostCenter',
+        target.id,
+        `Updated cost center ${cleanCode} - ${cleanName}.`,
+      );
+      if (user) {
+        const path = `users/${user.uid}/costCenters/${target.id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'costCenters', target.id), {
+            code: cleanCode,
+            name: cleanName,
+            kind: input.kind,
+            notes: cleanNotes,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          costCenters: (prev.costCenters ?? []).map((c) =>
+            c.id === target.id
+              ? { ...c, code: cleanCode, name: cleanName, kind: input.kind, notes: cleanNotes }
+              : c,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+      return { ok: true };
+    },
+    [user, makeNextAuditLog, commitLocal],
+  );
+
+  const toggleCostCenterActive = useCallback(
+    async (id: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = (current.costCenters ?? []).find((c) => c.id === id);
+      if (!target) return;
+      const nextActive = !target.isActive;
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        nextActive ? 'ENABLE_COST_CENTER' : 'DISABLE_COST_CENTER',
+        'CostCenter',
+        id,
+        `${nextActive ? 'Activated' : 'Archived'} cost center ${target.code} - ${target.name}.`,
+      );
+      if (user) {
+        const path = `users/${user.uid}/costCenters/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'costCenters', id), {
+            isActive: nextActive,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          costCenters: (prev.costCenters ?? []).map((c) =>
+            c.id === id ? { ...c, isActive: nextActive } : c,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, commitLocal],
+  );
+
+  const deleteCostCenter = useCallback(
+    async (id: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = (current.costCenters ?? []).find((c) => c.id === id);
+      if (!target) return;
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'costCenters', id));
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, `users/${user.uid}/costCenters/${id}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          costCenters: (prev.costCenters ?? []).filter((c) => c.id !== id),
+        }));
+      }
+    },
+    [user, commitLocal],
+  );
+
+  // --- Payables (Who You Owe) ---
+  const addPayable = useCallback(
+    async (input: {
+      vendorName: string;
+      description: string;
+      issueDate: string;
+      dueDate?: string;
+      amountCents: number;
+      notes?: string;
+      alsoPostEntry?: boolean;
+      debitAccountId?: string;
+      liabilityAccountCode?: '2100' | '2200';
+      costCenterId?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const cleanVendor = input.vendorName.trim().slice(0, 100);
+      const cleanDesc = input.description.trim().slice(0, 160);
+      const cleanDue = (input.dueDate ?? '').trim();
+      const cleanNotes = (input.notes ?? '').trim().slice(0, 200);
+      const liabilityCode: '2100' | '2200' = input.liabilityAccountCode === '2200' ? '2200' : '2100';
+
+      if (!cleanVendor) return { ok: false, error: 'Please enter the supplier or lender name.' };
+      if (!cleanDesc) return { ok: false, error: 'Please enter what this bill or loan is for.' };
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.issueDate)) {
+        return { ok: false, error: 'Please select a valid date (YYYY-MM-DD).' };
+      }
+      if (cleanDue && !/^\d{4}-\d{2}-\d{2}$/.test(cleanDue)) {
+        return { ok: false, error: 'Due date must be a valid date (YYYY-MM-DD).' };
+      }
+      if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) {
+        return { ok: false, error: 'Amount owed must be greater than zero.' };
+      }
+
+      const period = input.issueDate.slice(0, 7);
+      if (input.alsoPostEntry && isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Uncheck posting or pick an open date.` };
+      }
+
+      const id = `ap-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const item: PayableItem = {
+        id,
+        ownerId,
+        vendorName: cleanVendor,
+        description: cleanDesc,
+        issueDate: input.issueDate,
+        dueDate: cleanDue,
+        amountCents: input.amountCents,
+        paidCents: 0,
+        status: 'unpaid',
+        liabilityAccountCode: liabilityCode,
+        notes: cleanNotes,
+        createdAt: new Date().toISOString(),
+      };
+
+      let entryToCreate: JournalEntry | null = null;
+      if (input.alsoPostEntry && input.debitAccountId) {
+        const payableAcc =
+          current.accounts.find((a) => a.code === liabilityCode) ??
+          current.accounts.find((a) => a.code === '2100');
+        const debitAcc = current.accounts.find((a) => a.id === input.debitAccountId);
+        if (!payableAcc || !debitAcc) {
+          return { ok: false, error: `Required liability (${liabilityCode}) or offset account is missing.` };
+        }
+        if (payableAcc.id === debitAcc.id) {
+          return { ok: false, error: 'Please choose a different offset account.' };
+        }
+        const lines = buildPayableCreateLines({
+          vendorName: cleanVendor,
+          description: cleanDesc,
+          amountCents: input.amountCents,
+          debitAcc,
+          payableAcc,
+        });
+        const check = validateJournalEntryLines(lines, current.accounts, current.baseCurrency);
+        if (!check.valid) {
+          return { ok: false, error: check.error ?? 'Could not build balanced payable entry.' };
+        }
+        const entryId = `je-ap-${id}--${Date.now().toString(36)}`;
+        const entryNumber = generateEntryNumber(current.journalEntries, period);
+        entryToCreate = {
+          id: entryId,
+          ownerId,
+          entryNumber,
+          date: input.issueDate,
+          period,
+          memo: `Payable: ${cleanVendor} — ${cleanDesc}`.slice(0, 240),
+          reference: `AP-${cleanVendor}`.slice(0, 64),
+          receiptNote: cleanNotes.slice(0, 300),
+          ...(input.costCenterId ? { costCenterId: input.costCenterId } : {}),
+          source: 'payable',
+          status: 'posted',
+          reconciled: false,
+          totalCents: input.amountCents,
+          lines,
+          createdAt: new Date().toISOString(),
+        };
+      }
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'ADD_PAYABLE',
+        'Payable',
+        id,
+        `Added payable to ${cleanVendor} (${formatMoney(input.amountCents, current.baseCurrency)}): ${cleanDesc}.`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/payables/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'payables', id), {
+            ownerId: user.uid,
+            vendorName: item.vendorName,
+            description: item.description,
+            issueDate: item.issueDate,
+            dueDate: item.dueDate,
+            amountCents: item.amountCents,
+            paidCents: 0,
+            status: 'unpaid',
+            liabilityAccountCode: item.liabilityAccountCode,
+            notes: item.notes,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          if (entryToCreate) {
+            batch.set(doc(db, 'users', user.uid, 'journalEntries', entryToCreate.id), {
+              ownerId: user.uid,
+              entryNumber: entryToCreate.entryNumber,
+              date: entryToCreate.date,
+              period: entryToCreate.period,
+              memo: entryToCreate.memo,
+              reference: entryToCreate.reference,
+              receiptNote: entryToCreate.receiptNote ?? '',
+              ...(entryToCreate.costCenterId
+                ? { costCenterId: toSafeFirestoreId(entryToCreate.costCenterId, '') }
+                : {}),
+              source: entryToCreate.source,
+              status: entryToCreate.status,
+              reconciled: entryToCreate.reconciled,
+              totalCents: entryToCreate.totalCents,
+              lines: entryToCreate.lines,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          payables: [item, ...(prev.payables ?? [])],
+          journalEntries: entryToCreate
+            ? [entryToCreate, ...prev.journalEntries]
+            : prev.journalEntries,
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const recordPayablePayment = useCallback(
+    async (input: {
+      payableId: string;
+      paymentDate: string;
+      paymentCents: number;
+      paymentAccountId: string;
+      costCenterId?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = (current.payables ?? []).find((p) => p.id === input.payableId);
+      if (!target) return { ok: false, error: 'Payable not found.' };
+      const remaining = Math.max(0, target.amountCents - target.paidCents);
+      if (remaining <= 0) return { ok: false, error: 'This bill is already fully paid.' };
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.paymentDate)) {
+        return { ok: false, error: 'Please select a valid payment date (YYYY-MM-DD).' };
+      }
+      const period = input.paymentDate.slice(0, 7);
+      if (isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Pick an open date.` };
+      }
+      if (!Number.isInteger(input.paymentCents) || input.paymentCents <= 0) {
+        return { ok: false, error: 'Payment amount must be greater than zero.' };
+      }
+      if (input.paymentCents > remaining) {
+        return {
+          ok: false,
+          error: `Payment exceeds remaining balance of ${formatMoney(remaining, current.baseCurrency)}.`,
+        };
+      }
+
+      const liabilityCode = target.liabilityAccountCode === '2200' ? '2200' : '2100';
+      const payableAcc =
+        current.accounts.find((a) => a.code === liabilityCode) ??
+        current.accounts.find((a) => a.code === '2100');
+      const paymentAcc = current.accounts.find((a) => a.id === input.paymentAccountId);
+      if (!payableAcc || !paymentAcc) {
+        return { ok: false, error: 'Required cash/bank or liability account is missing.' };
+      }
+      if (!paymentAcc.isCash) {
+        return { ok: false, error: 'Payment account must be a cash or bank account.' };
+      }
+
+      const lines = buildPayablePaymentLines({
+        vendorName: target.vendorName,
+        description: target.description,
+        paymentCents: input.paymentCents,
+        payableAcc,
+        paymentAcc,
+      });
+      const check = validateJournalEntryLines(lines, current.accounts, current.baseCurrency);
+      if (!check.valid) {
+        return { ok: false, error: check.error ?? 'Could not build balanced payment entry.' };
+      }
+
+      const nextPaid = target.paidCents + input.paymentCents;
+      const nextStatus: PayableItem['status'] = nextPaid >= target.amountCents ? 'paid' : 'partial';
+      const entryId = `je-ap-pay-${target.id}--${Date.now().toString(36)}`;
+      const entryNumber = generateEntryNumber(current.journalEntries, period);
+      const entry: JournalEntry = {
+        id: entryId,
+        ownerId,
+        entryNumber,
+        date: input.paymentDate,
+        period,
+        memo: `Paid payable to ${target.vendorName}: ${target.description}`.slice(0, 240),
+        reference: `APPAY-${target.vendorName}`.slice(0, 64),
+        receiptNote: `Paid via ${paymentAcc.code} ${paymentAcc.name}`.slice(0, 300),
+        ...(input.costCenterId ? { costCenterId: input.costCenterId } : {}),
+        source: 'payable_payment',
+        status: 'posted',
+        reconciled: false,
+        totalCents: input.paymentCents,
+        lines,
+        createdAt: new Date().toISOString(),
+      };
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'PAY_PAYABLE',
+        'Payable',
+        target.id,
+        `Recorded ${formatMoney(input.paymentCents, current.baseCurrency)} payment to ${target.vendorName} (${nextStatus}).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/payables/${target.id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'payables', target.id), {
+            paidCents: nextPaid,
+            status: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'journalEntries', entryId), {
+            ownerId: user.uid,
+            entryNumber: entry.entryNumber,
+            date: entry.date,
+            period: entry.period,
+            memo: entry.memo,
+            reference: entry.reference,
+            receiptNote: entry.receiptNote ?? '',
+            ...(entry.costCenterId ? { costCenterId: toSafeFirestoreId(entry.costCenterId, '') } : {}),
+            source: entry.source,
+            status: entry.status,
+            reconciled: entry.reconciled,
+            totalCents: entry.totalCents,
+            lines: entry.lines,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          payables: (prev.payables ?? []).map((p) =>
+            p.id === target.id ? { ...p, paidCents: nextPaid, status: nextStatus } : p,
+          ),
+          journalEntries: [entry, ...prev.journalEntries],
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return {
+        ok: true,
+        message:
+          nextStatus === 'paid'
+            ? `Paid in full: ${target.vendorName}.`
+            : `Recorded partial payment of ${formatMoney(input.paymentCents, current.baseCurrency)} to ${target.vendorName}.`,
+      };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const deletePayable = useCallback(
+    async (payableId: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = (current.payables ?? []).find((p) => p.id === payableId);
+      if (!target) return;
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'payables', payableId));
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, `users/${user.uid}/payables/${payableId}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          payables: (prev.payables ?? []).filter((p) => p.id !== payableId),
+        }));
+      }
+    },
+    [user, commitLocal],
+  );
+
+  const syncPayablesToLedger = useCallback(
+    async (diffCents: number, period: string, liabilityCode: '2100' | '2200' = '2100'): Promise<StoreActionResult> => {
+      if (diffCents === 0) return { ok: true };
+      const current = workspaceRef.current;
+      if (isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed.` };
+      }
+      const payableAcc =
+        current.accounts.find((a) => a.code === liabilityCode) ??
+        current.accounts.find((a) => a.code === '2100');
+      const equityAcc = current.accounts.find((a) => a.code === '3000');
+      if (!payableAcc || !equityAcc) {
+        return { ok: false, error: 'Bills Payable (2100) or Owner Equity (3000) account not found.' };
+      }
+      const absCents = Math.abs(diffCents);
+      const date = getDateForPeriodAndDay(period, 1);
+      const lines: JournalLine[] =
+        diffCents > 0
+          ? [
+              {
+                accountId: equityAcc.id,
+                accountCode: equityAcc.code,
+                accountName: equityAcc.name,
+                debitCents: absCents,
+                creditCents: 0,
+                memo: 'Sync payables list to ledger',
+              },
+              {
+                accountId: payableAcc.id,
+                accountCode: payableAcc.code,
+                accountName: payableAcc.name,
+                debitCents: 0,
+                creditCents: absCents,
+                memo: 'Prior unpaid bills balance',
+              },
+            ]
+          : [
+              {
+                accountId: payableAcc.id,
+                accountCode: payableAcc.code,
+                accountName: payableAcc.name,
+                debitCents: absCents,
+                creditCents: 0,
+                memo: 'Sync payables list to ledger',
+              },
+              {
+                accountId: equityAcc.id,
+                accountCode: equityAcc.code,
+                accountName: equityAcc.name,
+                debitCents: 0,
+                creditCents: absCents,
+                memo: 'Reduce payables ledger balance',
+              },
+            ];
+      return createJournalEntry({
+        date,
+        memo: 'Synced Payables list balance to ledger',
+        reference: 'AP-SYNC',
+        source: 'payable',
+        status: 'posted',
+        lines,
+      });
+    },
+    [isPeriodClosed, createJournalEntry],
+  );
+
+  const restoreVoidedPayablePayments = useCallback(async (): Promise<StoreActionResult> => {
+    const current = workspaceRef.current;
+    const rollbacks = findUnappliedVoidedPayableRollbacks({
+      entries: current.journalEntries,
+      payables: current.payables ?? [],
+      accounts: current.accounts,
+    });
+    if (rollbacks.length === 0) {
+      return { ok: false, error: 'No unapplied voided payable payments found.' };
+    }
+    const totalRestored = rollbacks.reduce((s, r) => s + r.rollbackCents, 0);
+    const rollbackMap = new Map(rollbacks.map((r) => [r.payableId, r]));
+    const auditLog = makeNextAuditLog(
+      current.auditLogs,
+      'RESTORE_VOIDED_PAYABLE',
+      'Payable',
+      rollbacks[0].payableId,
+      `Restored ${formatMoney(totalRestored, current.baseCurrency)} from voided payment(s) back to payables.`,
+    );
+    if (user) {
+      const path = `users/${user.uid}/payables/${rollbacks[0].payableId}`;
+      try {
+        const batch = writeBatch(db);
+        for (const rb of rollbacks) {
+          batch.update(doc(db, 'users', user.uid, 'payables', rb.payableId), {
+            paidCents: rb.nextPaidCents,
+            status: rb.nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+          ownerId: user.uid,
+          sequence: auditLog.sequence,
+          action: auditLog.action,
+          entityType: auditLog.entityType,
+          entityId: auditLog.entityId,
+          summary: auditLog.summary,
+          actorEmail: auditLog.actorEmail,
+          previousHash: auditLog.previousHash,
+          checksum: auditLog.checksum,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, path);
+      }
+    } else {
+      commitLocal((prev) => ({
+        ...prev,
+        payables: (prev.payables ?? []).map((p) => {
+          const rb = rollbackMap.get(p.id);
+          return rb ? { ...p, paidCents: rb.nextPaidCents, status: rb.nextStatus } : p;
+        }),
+        auditLogs: [...prev.auditLogs, auditLog],
+      }));
+    }
+    return {
+      ok: true,
+      message: `Restored ${formatMoney(totalRestored, current.baseCurrency)} from voided payment(s) back to supplier balance(s).`,
+    };
+  }, [user, makeNextAuditLog, commitLocal]);
+
+  // --- Contacts Directory ---
+  const addContact = useCallback(
+    async (input: {
+      name: string;
+      kind: ContactKind;
+      phone?: string;
+      email?: string;
+      address?: string;
+      paymentTerms?: string;
+      notes?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const cleanName = input.name.trim().slice(0, 100);
+      if (!cleanName) return { ok: false, error: 'Contact name is required.' };
+      if ((current.contacts ?? []).some((c) => c.name.toLowerCase() === cleanName.toLowerCase())) {
+        return { ok: false, error: 'A contact with that name already exists.' };
+      }
+      const id = `ct-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const item: ContactItem = {
+        id,
+        ownerId,
+        name: cleanName,
+        kind: input.kind,
+        phone: (input.phone ?? '').trim().slice(0, 40),
+        email: (input.email ?? '').trim().slice(0, 160),
+        address: (input.address ?? '').trim().slice(0, 200),
+        paymentTerms: (input.paymentTerms ?? '').trim().slice(0, 60),
+        notes: (input.notes ?? '').trim().slice(0, 200),
+        createdAt: new Date().toISOString(),
+      };
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'ADD_CONTACT',
+        'Contact',
+        id,
+        `Added ${input.kind} contact: ${cleanName}.`,
+      );
+      if (user) {
+        const path = `users/${user.uid}/contacts/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'contacts', id), {
+            ownerId: user.uid,
+            name: item.name,
+            kind: item.kind,
+            phone: item.phone,
+            email: item.email,
+            address: item.address,
+            paymentTerms: item.paymentTerms,
+            notes: item.notes,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          contacts: [...(prev.contacts ?? []), item].sort((a, b) => a.name.localeCompare(b.name)),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+      return { ok: true };
+    },
+    [user, ownerId, makeNextAuditLog, commitLocal],
+  );
+
+  const updateContact = useCallback(
+    async (input: {
+      id: string;
+      name: string;
+      kind: ContactKind;
+      phone?: string;
+      email?: string;
+      address?: string;
+      paymentTerms?: string;
+      notes?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const target = (current.contacts ?? []).find((c) => c.id === input.id);
+      if (!target) return { ok: false, error: 'Contact not found.' };
+      const cleanName = input.name.trim().slice(0, 100);
+      if (!cleanName) return { ok: false, error: 'Contact name is required.' };
+      const updated = {
+        name: cleanName,
+        kind: input.kind,
+        phone: (input.phone ?? '').trim().slice(0, 40),
+        email: (input.email ?? '').trim().slice(0, 160),
+        address: (input.address ?? '').trim().slice(0, 200),
+        paymentTerms: (input.paymentTerms ?? '').trim().slice(0, 60),
+        notes: (input.notes ?? '').trim().slice(0, 200),
+      };
+      if (user) {
+        const path = `users/${user.uid}/contacts/${target.id}`;
+        try {
+          await updateDoc(doc(db, 'users', user.uid, 'contacts', target.id), {
+            ...updated,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          contacts: (prev.contacts ?? []).map((c) =>
+            c.id === target.id ? { ...c, ...updated } : c,
+          ),
+        }));
+      }
+      return { ok: true };
+    },
+    [user, commitLocal],
+  );
+
+  const deleteContact = useCallback(
+    async (id: string): Promise<void> => {
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'contacts', id));
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, `users/${user.uid}/contacts/${id}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          contacts: (prev.contacts ?? []).filter((c) => c.id !== id),
+        }));
+      }
+    },
+    [user, commitLocal],
+  );
+
+  // --- Quick Entry Templates ---
+  const addEntryTemplate = useCallback(
+    async (input: {
+      name: string;
+      mode: EntryTemplateMode;
+      memo: string;
+      amountCents: number;
+      categoryAccountId: string;
+      paymentAccountId: string;
+      costCenterId?: string;
+      reference?: string;
+    }): Promise<StoreActionResult> => {
+      const cleanName = input.name.trim().slice(0, 80);
+      if (!cleanName) return { ok: false, error: 'Please enter a template name.' };
+      const id = `tpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const item: EntryTemplate = {
+        id,
+        ownerId,
+        name: cleanName,
+        mode: input.mode,
+        memo: input.memo.trim().slice(0, 240),
+        amountCents: Math.max(0, Math.round(input.amountCents || 0)),
+        categoryAccountId: input.categoryAccountId.slice(0, 128),
+        paymentAccountId: input.paymentAccountId.slice(0, 128),
+        costCenterId: (input.costCenterId ?? '').trim(),
+        reference: (input.reference ?? '').trim().slice(0, 64),
+        createdAt: new Date().toISOString(),
+      };
+      if (user) {
+        const path = `users/${user.uid}/entryTemplates/${id}`;
+        try {
+          await setDoc(doc(db, 'users', user.uid, 'entryTemplates', id), {
+            ownerId: user.uid,
+            name: item.name,
+            mode: item.mode,
+            memo: item.memo,
+            amountCents: item.amountCents,
+            categoryAccountId: item.categoryAccountId,
+            paymentAccountId: item.paymentAccountId,
+            costCenterId: item.costCenterId ? toSafeFirestoreId(item.costCenterId, '') : '',
+            reference: item.reference,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          entryTemplates: [...(prev.entryTemplates ?? []), item].sort((a, b) =>
+            a.name.localeCompare(b.name),
+          ),
+        }));
+      }
+      return { ok: true, message: `Saved template "${cleanName}".` };
+    },
+    [user, ownerId, commitLocal],
+  );
+
+  const deleteEntryTemplate = useCallback(
+    async (id: string): Promise<void> => {
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'entryTemplates', id));
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, `users/${user.uid}/entryTemplates/${id}`);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          entryTemplates: (prev.entryTemplates ?? []).filter((t) => t.id !== id),
+        }));
+      }
+    },
+    [user, commitLocal],
+  );
+
   return {
     authReady,
     user,
@@ -4157,6 +5260,20 @@ export function useLedgerStore() {
     deleteReceivable,
     syncReceivablesToLedger,
     restoreVoidedReceivablePayments,
+    addCostCenter,
+    updateCostCenter,
+    toggleCostCenterActive,
+    deleteCostCenter,
+    addPayable,
+    recordPayablePayment,
+    deletePayable,
+    syncPayablesToLedger,
+    restoreVoidedPayablePayments,
+    addContact,
+    updateContact,
+    deleteContact,
+    addEntryTemplate,
+    deleteEntryTemplate,
     syncLocalDataToCloud,
     restoreWorkspaceBackup,
     loginWithGoogle,
