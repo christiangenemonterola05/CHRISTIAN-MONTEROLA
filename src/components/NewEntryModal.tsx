@@ -17,6 +17,7 @@ import type {
   JournalStatus,
 } from '../accounting/types';
 import type { StoreActionResult } from '../state/useLedgerStore';
+import { SearchableAccountSelect } from './SearchableAccountSelect';
 
 interface NewEntryModalProps {
   open: boolean;
@@ -24,6 +25,7 @@ interface NewEntryModalProps {
   accounts: Account[];
   costCenters?: CostCenter[];
   entryTemplates?: EntryTemplate[];
+  recentAccountIds?: string[];
   currency: CurrencyCode;
   defaultPeriod: string;
   editingEntry?: JournalEntry | null;
@@ -74,6 +76,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   accounts,
   costCenters = [],
   entryTemplates = [],
+  recentAccountIds = [],
   currency,
   defaultPeriod,
   editingEntry,
@@ -654,40 +657,43 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
                       ? 'Income Source (Credit)'
                       : 'Payable / Loan (Debit)'}
                   </label>
-                  <select
+                  <SearchableAccountSelect
                     id="quick-category"
+                    ariaLabel={
+                      mode === 'quick_expense'
+                        ? 'Expense Category (Debit)'
+                        : mode === 'quick_income'
+                        ? 'Income Source (Credit)'
+                        : 'Payable / Loan (Debit)'
+                    }
+                    accounts={
+                      mode === 'quick_expense'
+                        ? expenseAccounts
+                        : mode === 'quick_income'
+                        ? revenueAccounts
+                        : payableAccounts
+                    }
                     value={categoryAccountId}
-                    onChange={(e) => setCategoryAccountId(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
-                  >
-                    {(mode === 'quick_expense'
-                      ? expenseAccounts
-                      : mode === 'quick_income'
-                      ? revenueAccounts
-                      : payableAccounts
-                    ).map((acc) => (
-                      <option key={acc.id} value={acc.id}>
-                        {acc.code} · {acc.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setCategoryAccountId}
+                    hintText={memo}
+                    recentAccountIds={recentAccountIds}
+                    placeholder="Type to find account..."
+                  />
                 </div>
                 <div>
                   <label htmlFor="quick-funding" className="block text-xs font-medium text-[#8B949E] mb-1">
                     {mode === 'quick_income' ? 'Put Into (Debit)' : 'Paid From (Credit)'}
                   </label>
-                  <select
+                  <SearchableAccountSelect
                     id="quick-funding"
+                    ariaLabel={mode === 'quick_income' ? 'Put Into (Debit)' : 'Paid From (Credit)'}
+                    accounts={mode === 'quick_expense' ? fundingAccounts : cashAccounts}
                     value={paymentAccountId}
-                    onChange={(e) => setPaymentAccountId(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
-                  >
-                    {(mode === 'quick_expense' ? fundingAccounts : cashAccounts).map((acc) => (
-                      <option key={acc.id} value={acc.id}>
-                        {acc.code} · {acc.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setPaymentAccountId}
+                    hintText={memo}
+                    recentAccountIds={recentAccountIds}
+                    placeholder="Type to find account..."
+                  />
                 </div>
               </div>
 
@@ -725,22 +731,20 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
               {lines.map((line, idx) => (
                 <div key={line.key} className="grid grid-cols-12 gap-2 items-center">
                   <div className="col-span-5">
-                    <select
-                      aria-label={`Line ${idx + 1} account`}
+                    <SearchableAccountSelect
+                      ariaLabel={`Line ${idx + 1} account`}
+                      accounts={activeAccounts}
                       value={line.accountId}
-                      onChange={(e) =>
+                      onChange={(nextId) =>
                         setLines((prev) =>
-                          prev.map((p) => (p.key === line.key ? { ...p, accountId: e.target.value } : p)),
+                          prev.map((p) => (p.key === line.key ? { ...p, accountId: nextId } : p)),
                         )
                       }
-                      className="w-full px-2.5 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
-                    >
-                      {activeAccounts.map((acc) => (
-                        <option key={acc.id} value={acc.id}>
-                          {acc.code} · {acc.name}
-                        </option>
-                      ))}
-                    </select>
+                      hintText={memo}
+                      recentAccountIds={recentAccountIds}
+                      compact
+                      placeholder="Type code or name..."
+                    />
                   </div>
                   <div className="col-span-3">
                     <input

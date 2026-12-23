@@ -3,6 +3,7 @@ import { CalendarClock, CheckCircle2, Copy, Plus, Trash2 } from 'lucide-react';
 import { formatMoney, formatPeriodLabel, parseMoneyToCents, shiftPeriod } from '../accounting/engine';
 import type { Account, BudgetProgress, CostCenter, CurrencyCode, RecurringBill } from '../accounting/types';
 import type { StoreActionResult } from '../state/useLedgerStore';
+import { SearchableAccountSelect } from './SearchableAccountSelect';
 
 interface BudgetsViewProps {
   period: string;
@@ -242,27 +243,15 @@ export const BudgetsView: React.FC<BudgetsViewProps> = ({
             <label htmlFor="budget-account" className="block text-xs text-[#8B949E] mb-1">
               Category or Monthly Payable (Credit Card / Loans)
             </label>
-            <select
+            <SearchableAccountSelect
               id="budget-account"
+              ariaLabel="Category or Monthly Payable"
+              accounts={[...expenseAccounts, ...payableAccounts]}
               value={selectedAccountId}
-              onChange={(e) => setSelectedAccountId(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500"
-            >
-              <optgroup label="Expenses">
-                {expenseAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.code} · {acc.name}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Monthly Payables (Credit Card, Loans, Bills)">
-                {payableAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.code} · {acc.name} (Payable)
-                  </option>
-                ))}
-              </optgroup>
-            </select>
+              onChange={setSelectedAccountId}
+              compact
+              placeholder="Type to search category..."
+            />
           </div>
 
           {activeCostCenters.length > 0 && (
@@ -553,52 +542,31 @@ export const BudgetsView: React.FC<BudgetsViewProps> = ({
               <label htmlFor="rb-target" className="block text-xs text-[#8B949E] mb-1">
                 Category / Payable
               </label>
-              <select
+              <SearchableAccountSelect
                 id="rb-target"
+                ariaLabel="Recurring bill category or payable"
+                accounts={[...expenseAccounts, ...payableAccounts, ...revenueAccounts]}
                 value={rbTargetId}
-                onChange={(e) => setRbTargetId(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
-              >
-                <optgroup label="Expenses">
-                  {expenseAccounts.map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.code} · {acc.name}
-                    </option>
-                  ))}
-                </optgroup>
-                <optgroup label="Payables / Loans">
-                  {payableAccounts.map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.code} · {acc.name}
-                    </option>
-                  ))}
-                </optgroup>
-                <optgroup label="Income">
-                  {revenueAccounts.map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.code} · {acc.name}
-                    </option>
-                  ))}
-                </optgroup>
-              </select>
+                onChange={setRbTargetId}
+                hintText={rbName}
+                compact
+                placeholder="Type to search category..."
+              />
             </div>
 
             <div>
               <label htmlFor="rb-payment" className="block text-xs text-[#8B949E] mb-1">
                 Paid From / Deposit To
               </label>
-              <select
+              <SearchableAccountSelect
                 id="rb-payment"
+                ariaLabel="Paid From or Deposit To"
+                accounts={fundingAccounts}
                 value={rbPaymentId}
-                onChange={(e) => setRbPaymentId(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3]"
-              >
-                {fundingAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.code} · {acc.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setRbPaymentId}
+                compact
+                placeholder="Type to search account..."
+              />
             </div>
 
             <div>

@@ -34,6 +34,7 @@ import {
   formatPeriodLabel,
   getCurrentPeriod,
 } from './accounting/engine';
+import { getRecentAccountIds } from './accounting/accountSearch';
 import { buildWorkspaceBackupPayload } from './accounting/syncHelpers';
 import type { CurrencyCode, JournalEntry } from './accounting/types';
 import { AssetsInventoryView } from './components/AssetsInventoryView';
@@ -319,6 +320,11 @@ export default function App() {
   const trends = useMemo(
     () => computeMonthlyTrends(workspace.accounts, workspace.journalEntries, availablePeriods),
     [workspace.accounts, workspace.journalEntries, availablePeriods],
+  );
+
+  const recentAccountIds = useMemo(
+    () => getRecentAccountIds(workspace.journalEntries, 6),
+    [workspace.journalEntries],
   );
 
   const realTimeCashOutflowCents = useMemo(
@@ -1019,6 +1025,7 @@ export default function App() {
         accounts={workspace.accounts}
         costCenters={workspace.costCenters ?? []}
         entryTemplates={workspace.entryTemplates ?? []}
+        recentAccountIds={recentAccountIds}
         currency={workspace.baseCurrency}
         defaultPeriod={activePeriod}
         editingEntry={editingEntry}

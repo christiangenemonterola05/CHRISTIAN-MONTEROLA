@@ -4,6 +4,7 @@ import { formatMoney } from '../accounting/engine';
 import type { Account, CostCenter, CurrencyCode, JournalEntry, JournalStatus } from '../accounting/types';
 import type { StoreActionResult } from '../state/useLedgerStore';
 import { downloadCsvReport } from '../utils/exportReports';
+import { SearchableAccountSelect } from './SearchableAccountSelect';
 
 interface LedgerViewProps {
   entries: JournalEntry[];
@@ -169,22 +170,19 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
             <option value="voided">Voided</option>
           </select>
 
-          <select
-            aria-label="Filter by account"
+          <SearchableAccountSelect
+            ariaLabel="Filter by account"
+            accounts={accounts}
             value={effectiveAccountFilter}
-            onChange={(e) => {
+            onChange={(nextId) => {
               onClearAccountFilter();
-              setAccountFilter(e.target.value);
+              setAccountFilter(nextId);
             }}
-            className="px-3 py-2 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500 max-w-[220px]"
-          >
-            <option value="">All Accounts</option>
-            {accounts.map((acc) => (
-              <option key={acc.id} value={acc.id}>
-                {acc.code} · {acc.name}
-              </option>
-            ))}
-          </select>
+            allowEmptyLabel="All Accounts"
+            compact
+            className="w-[210px] shrink-0"
+            placeholder="All Accounts"
+          />
 
           {costCenters.length > 0 && (
             <select
