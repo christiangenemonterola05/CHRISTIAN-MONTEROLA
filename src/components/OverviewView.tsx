@@ -177,7 +177,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        setBriefingError(data.error || 'Could not generate monthly briefing right now.');
+        setBriefingError(
+          data.error || `Could not generate monthly briefing right now (HTTP ${resp.status}).`,
+        );
         return;
       }
       setBriefing({

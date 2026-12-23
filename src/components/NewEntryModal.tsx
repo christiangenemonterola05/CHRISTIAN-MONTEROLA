@@ -467,7 +467,10 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        setSmartNote({ ok: false, text: data.error || 'Could not parse entry with AI right now.' });
+        setSmartNote({
+          ok: false,
+          text: data.error || `Could not parse entry with AI right now (HTTP ${resp.status}).`,
+        });
         return;
       }
       applyDraftFields(data);
@@ -558,7 +561,10 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        setSmartNote({ ok: false, text: data.error || 'Could not scan receipt right now.' });
+        setSmartNote({
+          ok: false,
+          text: data.error || `Could not scan receipt right now (HTTP ${resp.status}).`,
+        });
         return;
       }
 
