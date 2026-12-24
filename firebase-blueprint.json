@@ -754,6 +754,63 @@
         }
       },
       "required": ["ownerId", "name", "mode", "memo", "amountCents", "categoryAccountId", "paymentAccountId", "costCenterId", "reference", "createdAt", "updatedAt"]
+    },
+    "InstallmentPlan": {
+      "title": "InstallmentPlan",
+      "description": "Multi-month installment plan tracked per person without inflating current-month deficits.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "itemName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "startMonth": {
+          "type": "string",
+          "maxLength": 7,
+          "pattern": "^[0-9]{4}-[0-9]{2}$"
+        },
+        "totalMonths": {
+          "type": "integer"
+        },
+        "monthlyAmountCents": {
+          "type": "integer"
+        },
+        "monthsPaidBeforeStart": {
+          "type": "integer"
+        },
+        "dueDay": {
+          "type": "integer"
+        },
+        "lastPostedPeriod": {
+          "type": "string",
+          "maxLength": 7
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "clientName", "itemName", "startMonth", "totalMonths", "monthlyAmountCents", "monthsPaidBeforeStart", "dueDay", "lastPostedPeriod", "notes", "isActive", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -816,6 +873,10 @@
     "/users/{userId}/entryTemplates/{templateId}": {
       "schema": { "$ref": "#/entities/EntryTemplate" },
       "description": "User-scoped reusable quick-entry transaction templates."
+    },
+    "/users/{userId}/installmentPlans/{planId}": {
+      "schema": { "$ref": "#/entities/InstallmentPlan" },
+      "description": "User-scoped multi-month installment plans linked to receivables."
     }
   }
 }

@@ -119,6 +119,10 @@ export default function App() {
     deleteReceivable,
     syncReceivablesToLedger,
     restoreVoidedReceivablePayments,
+    addInstallmentPlan,
+    postInstallmentDueToReceivables,
+    toggleInstallmentPlanActive,
+    deleteInstallmentPlan,
     addCostCenter,
     updateCostCenter,
     toggleCostCenterActive,
@@ -939,6 +943,11 @@ export default function App() {
               onDeleteReceivable={deleteReceivable}
               onSyncReceivablesToLedger={syncReceivablesToLedger}
               onRestoreVoidedPayments={restoreVoidedReceivablePayments}
+              installmentPlans={workspace.installmentPlans ?? []}
+              onAddInstallmentPlan={addInstallmentPlan}
+              onPostInstallmentDue={postInstallmentDueToReceivables}
+              onToggleInstallmentActive={toggleInstallmentPlanActive}
+              onDeleteInstallmentPlan={deleteInstallmentPlan}
             />
           )}
 

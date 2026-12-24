@@ -39,6 +39,11 @@ import {
   shiftPeriod,
   validateJournalEntryLines,
 } from '../accounting/engine';
+import {
+  buildInstallmentNoteTag,
+  computeInstallmentPlanProgress,
+  extractInstallmentPlanIdFromNotes,
+} from '../accounting/installments';
 import { computeFifoPaymentAllocation } from '../accounting/receivableMonthly';
 import { createCleanAccounts, createFreshWorkspace } from '../accounting/seedData';
 import {
@@ -63,6 +68,7 @@ import type {
   EntryTemplateMode,
   FixedAsset,
   FixedAssetStatus,
+  InstallmentPlan,
   InventoryItem,
   JournalEntry,
   JournalLine,
@@ -119,6 +125,7 @@ function loadLocalWorkspace(): WorkspaceState {
           payables: Array.isArray(parsed.payables) ? parsed.payables : [],
           contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
           entryTemplates: Array.isArray(parsed.entryTemplates) ? parsed.entryTemplates : [],
+          installmentPlans: Array.isArray(parsed.installmentPlans) ? parsed.installmentPlans : [],
         };
       }
     }
@@ -161,6 +168,7 @@ const EMPTY_LOCAL_SUMMARY: LocalSyncSummary = {
   payableCount: 0,
   contactCount: 0,
   entryTemplateCount: 0,
+  installmentPlanCount: 0,
   customAccountCount: 0,
   totalCount: 0,
 };
@@ -455,6 +463,39 @@ export function useLedgerStore() {
             paidCents,
             status,
             notes: (rec.notes || '').slice(0, 200),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      for (const plan of local.installmentPlans ?? []) {
+        if (!plan.itemName || !plan.clientName || plan.monthlyAmountCents <= 0) continue;
+        const id = toSafeFirestoreId(plan.id, 'inst');
+        const totalMonths = Math.min(120, Math.max(1, Math.round(plan.totalMonths || 1)));
+        const monthsPaidBeforeStart = Math.min(
+          totalMonths,
+          Math.max(0, Math.round(plan.monthsPaidBeforeStart || 0)),
+        );
+        const startMonth = /^\d{4}-\d{2}$/.test(plan.startMonth)
+          ? plan.startMonth
+          : new Date().toISOString().slice(0, 7);
+        const lastPostedPeriod = /^\d{4}-\d{2}$/.test(plan.lastPostedPeriod)
+          ? plan.lastPostedPeriod
+          : '';
+        writers.push((batch) =>
+          batch.set(doc(db, 'users', uid, 'installmentPlans', id), {
+            ownerId: uid,
+            clientName: (plan.clientName || 'Client').slice(0, 100),
+            itemName: (plan.itemName || 'Installment').slice(0, 120),
+            startMonth,
+            totalMonths,
+            monthlyAmountCents: Math.max(1, Math.round(plan.monthlyAmountCents)),
+            monthsPaidBeforeStart,
+            dueDay: Math.min(31, Math.max(1, Math.round(plan.dueDay || 1))),
+            lastPostedPeriod,
+            notes: (plan.notes || '').slice(0, 200),
+            isActive: Boolean(plan.isActive),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           }),
@@ -760,6 +801,9 @@ export function useLedgerStore() {
       });
       subscribeSubcollection<ReceivableItem>('receivables', 'issueDate', 'desc', (receivables) => {
         setWorkspace((prev) => ({ ...prev, receivables }));
+      });
+      subscribeSubcollection<InstallmentPlan>('installmentPlans', 'itemName', 'asc', (installmentPlans) => {
+        setWorkspace((prev) => ({ ...prev, installmentPlans }));
       });
       subscribeSubcollection<CostCenter>('costCenters', 'name', 'asc', (costCenters) => {
         setWorkspace((prev) => ({ ...prev, costCenters }));
@@ -3619,6 +3663,7 @@ export function useLedgerStore() {
         'budgets',
         'recurringBills',
         'receivables',
+        'installmentPlans',
         'costCenters',
         'payables',
         'contacts',
@@ -3736,6 +3781,7 @@ export function useLedgerStore() {
           'budgets',
           'recurringBills',
           'receivables',
+          'installmentPlans',
           'costCenters',
           'payables',
           'contacts',
@@ -4343,9 +4389,27 @@ export function useLedgerStore() {
         `Removed receivable "${target.clientName}" (${target.description}).`,
       );
 
+      const linkedPlanId = extractInstallmentPlanIdFromNotes(target.notes);
+      const linkedPeriod = /^\d{4}-\d{2}/.test(target.issueDate)
+        ? target.issueDate.slice(0, 7)
+        : '';
+      const linkedPlanToReset = linkedPlanId
+        ? (current.installmentPlans ?? []).find(
+            (p) => p.id === linkedPlanId && p.lastPostedPeriod === linkedPeriod,
+          )
+        : undefined;
+
       if (user) {
         try {
-          await deleteDoc(doc(db, 'users', user.uid, 'receivables', receivableId));
+          const batch = writeBatch(db);
+          batch.delete(doc(db, 'users', user.uid, 'receivables', receivableId));
+          if (linkedPlanToReset) {
+            batch.update(doc(db, 'users', user.uid, 'installmentPlans', linkedPlanToReset.id), {
+              lastPostedPeriod: '',
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
           await persistAuditLogFirestore(auditLog);
         } catch (error) {
           handleFirestoreError(
@@ -4358,6 +4422,11 @@ export function useLedgerStore() {
         commitLocal((prev) => ({
           ...prev,
           receivables: (prev.receivables ?? []).filter((r) => r.id !== receivableId),
+          installmentPlans: linkedPlanToReset
+            ? (prev.installmentPlans ?? []).map((p) =>
+                p.id === linkedPlanToReset.id ? { ...p, lastPostedPeriod: '' } : p,
+              )
+            : prev.installmentPlans,
           auditLogs: [...prev.auditLogs, auditLog],
         }));
       }
@@ -4496,6 +4565,369 @@ export function useLedgerStore() {
       message: `Restored ${formatMoney(totalRestored, current.baseCurrency)} from voided payment(s) back to client balance(s).`,
     };
   }, [user, makeNextAuditLog, commitLocal]);
+
+  // --- Installment Plans ---
+  const addInstallmentPlan = useCallback(
+    async (input: {
+      clientName: string;
+      itemName: string;
+      startMonth: string;
+      totalMonths: number;
+      monthlyAmountCents: number;
+      monthsPaidBeforeStart: number;
+      dueDay: number;
+      notes?: string;
+    }): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const cleanClient = input.clientName.trim().slice(0, 100);
+      const cleanItem = input.itemName.trim().slice(0, 120);
+      const cleanNotes = (input.notes ?? '').trim().slice(0, 200);
+      if (!cleanClient) {
+        return { ok: false, error: 'Please enter the person or client name.' };
+      }
+      if (!cleanItem) {
+        return { ok: false, error: 'Please enter the installment item name.' };
+      }
+      if (!/^\d{4}-\d{2}$/.test(input.startMonth)) {
+        return { ok: false, error: 'Start month must be in YYYY-MM format.' };
+      }
+      const totalMonths = Math.round(Number(input.totalMonths));
+      if (!Number.isInteger(totalMonths) || totalMonths < 1 || totalMonths > 120) {
+        return { ok: false, error: 'Total months must be between 1 and 120.' };
+      }
+      if (!Number.isInteger(input.monthlyAmountCents) || input.monthlyAmountCents <= 0) {
+        return { ok: false, error: 'Monthly due must be greater than zero.' };
+      }
+      const monthsPaidBeforeStart = Math.min(
+        totalMonths,
+        Math.max(0, Math.round(Number(input.monthsPaidBeforeStart) || 0)),
+      );
+      const dueDay = Math.min(31, Math.max(1, Math.round(Number(input.dueDay) || 1)));
+
+      const id = `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const plan: InstallmentPlan = {
+        id,
+        ownerId,
+        clientName: cleanClient,
+        itemName: cleanItem,
+        startMonth: input.startMonth,
+        totalMonths,
+        monthlyAmountCents: input.monthlyAmountCents,
+        monthsPaidBeforeStart,
+        dueDay,
+        lastPostedPeriod: '',
+        notes: cleanNotes,
+        isActive: true,
+      };
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'ADD_INSTALLMENT_PLAN',
+        'InstallmentPlan',
+        id,
+        `Added installment plan "${cleanItem}" for ${cleanClient} (${formatMoney(plan.monthlyAmountCents, current.baseCurrency)}/mo × ${totalMonths} mos).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/installmentPlans/${id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'installmentPlans', id), {
+            ownerId: user.uid,
+            clientName: plan.clientName,
+            itemName: plan.itemName,
+            startMonth: plan.startMonth,
+            totalMonths: plan.totalMonths,
+            monthlyAmountCents: plan.monthlyAmountCents,
+            monthsPaidBeforeStart: plan.monthsPaidBeforeStart,
+            dueDay: plan.dueDay,
+            lastPostedPeriod: '',
+            notes: plan.notes,
+            isActive: true,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          installmentPlans: [...(prev.installmentPlans ?? []), plan],
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return { ok: true, message: `Added installment plan "${cleanItem}".` };
+    },
+    [user, ownerId, makeNextAuditLog, commitLocal],
+  );
+
+  const postInstallmentDueToReceivables = useCallback(
+    async (planId: string, period: string, alsoPostEntry: boolean): Promise<StoreActionResult> => {
+      const current = workspaceRef.current;
+      const plan = (current.installmentPlans ?? []).find((p) => p.id === planId);
+      if (!plan) {
+        return { ok: false, error: 'Installment plan not found.' };
+      }
+      if (!/^\d{4}-\d{2}$/.test(period)) {
+        return { ok: false, error: 'Please select a valid month.' };
+      }
+      if (alsoPostEntry && isPeriodClosed(period)) {
+        return { ok: false, error: `${period} is already closed. Uncheck posting or pick an open month.` };
+      }
+
+      const progress = computeInstallmentPlanProgress(plan, current.receivables ?? [], period);
+      if (progress.remainingPayoffCents <= 0) {
+        return { ok: false, error: `"${plan.itemName}" is already paid off.` };
+      }
+      if (progress.alreadyPostedForPeriod) {
+        return { ok: false, error: `${period} due for "${plan.itemName}" is already posted.` };
+      }
+
+      const dueAmountCents = Math.min(plan.monthlyAmountCents, progress.remainingPayoffCents);
+      const issueDate = getDateForPeriodAndDay(period, plan.dueDay);
+      const description = `${plan.itemName} (${progress.nextInstallmentNumber}/${plan.totalMonths})`.slice(0, 160);
+      const noteTag = buildInstallmentNoteTag(plan.id);
+      const notes = [noteTag, plan.notes].filter(Boolean).join(' · ').slice(0, 200);
+
+      const receivableAcc =
+        current.accounts.find((a) => a.code === '1200') ??
+        current.accounts.find((a) => a.type === 'asset' && !a.isCash);
+      const offsetAcc =
+        current.accounts.find((a) => a.code === '3010') ??
+        current.accounts.find((a) => a.type === 'equity');
+
+      if (alsoPostEntry && (!receivableAcc || !offsetAcc)) {
+        return { ok: false, error: 'Required Money Owed to You (1200) or Starting Balance (3010) account is missing.' };
+      }
+
+      const recId = `ar-inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const receivable: ReceivableItem = {
+        id: recId,
+        ownerId,
+        clientName: plan.clientName,
+        description,
+        issueDate,
+        dueDate: issueDate,
+        amountCents: dueAmountCents,
+        paidCents: 0,
+        status: 'unpaid',
+        notes,
+      };
+
+      let journalEntry: JournalEntry | null = null;
+      if (alsoPostEntry && receivableAcc && offsetAcc) {
+        const lines = buildReceivableCreateLines({
+          clientName: plan.clientName,
+          description,
+          amountCents: dueAmountCents,
+          receivableAcc,
+          creditAcc: offsetAcc,
+        });
+        const check = validateJournalEntryLines(lines, current.accounts, current.baseCurrency);
+        if (!check.valid) {
+          return { ok: false, error: check.error ?? 'Could not build balanced entry.' };
+        }
+        journalEntry = {
+          id: `je-inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          ownerId,
+          entryNumber: generateEntryNumber(current.journalEntries, period),
+          date: issueDate,
+          period,
+          memo: `Installment: ${plan.clientName} — ${description}`.slice(0, 240),
+          reference: `INST-${period}`.slice(0, 64).toUpperCase(),
+          receiptNote: '',
+          source: 'receivable',
+          status: 'posted',
+          reconciled: false,
+          totalCents: dueAmountCents,
+          lines,
+        };
+      }
+
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'POST_INSTALLMENT_DUE',
+        'InstallmentPlan',
+        plan.id,
+        `Posted ${period} due for "${plan.itemName}" (${plan.clientName}, ${formatMoney(dueAmountCents, current.baseCurrency)}).`,
+      );
+
+      if (user) {
+        const path = `users/${user.uid}/installmentPlans/${plan.id}`;
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'users', user.uid, 'receivables', recId), {
+            ownerId: user.uid,
+            clientName: receivable.clientName,
+            description: receivable.description,
+            issueDate: receivable.issueDate,
+            dueDate: receivable.dueDate,
+            amountCents: receivable.amountCents,
+            paidCents: 0,
+            status: 'unpaid',
+            notes: receivable.notes,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'users', user.uid, 'installmentPlans', plan.id), {
+            lastPostedPeriod: period,
+            updatedAt: serverTimestamp(),
+          });
+          if (journalEntry) {
+            batch.set(doc(db, 'users', user.uid, 'journalEntries', journalEntry.id), {
+              ownerId: user.uid,
+              entryNumber: journalEntry.entryNumber,
+              date: journalEntry.date,
+              period: journalEntry.period,
+              memo: journalEntry.memo,
+              reference: journalEntry.reference,
+              receiptNote: '',
+              source: journalEntry.source,
+              status: journalEntry.status,
+              reconciled: journalEntry.reconciled,
+              totalCents: journalEntry.totalCents,
+              lines: journalEntry.lines,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          receivables: [receivable, ...(prev.receivables ?? [])],
+          installmentPlans: (prev.installmentPlans ?? []).map((p) =>
+            p.id === plan.id ? { ...p, lastPostedPeriod: period } : p,
+          ),
+          journalEntries: journalEntry ? [journalEntry, ...prev.journalEntries] : prev.journalEntries,
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+
+      return {
+        ok: true,
+        message: `Added ${period} due (${formatMoney(dueAmountCents, current.baseCurrency)}) for "${plan.itemName}".`,
+      };
+    },
+    [user, ownerId, isPeriodClosed, generateEntryNumber, makeNextAuditLog, commitLocal],
+  );
+
+  const toggleInstallmentPlanActive = useCallback(
+    async (planId: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = (current.installmentPlans ?? []).find((p) => p.id === planId);
+      if (!target) return;
+      const nextActive = !target.isActive;
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'TOGGLE_INSTALLMENT_PLAN',
+        'InstallmentPlan',
+        planId,
+        `${nextActive ? 'Resumed' : 'Paused'} installment plan "${target.itemName}" (${target.clientName}).`,
+      );
+      if (user) {
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', user.uid, 'installmentPlans', planId), {
+            isActive: nextActive,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'users', user.uid, 'auditLogs', auditLog.id), {
+            ownerId: user.uid,
+            sequence: auditLog.sequence,
+            action: auditLog.action,
+            entityType: auditLog.entityType,
+            entityId: auditLog.entityId,
+            summary: auditLog.summary,
+            actorEmail: auditLog.actorEmail,
+            previousHash: auditLog.previousHash,
+            checksum: auditLog.checksum,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(
+            error,
+            OperationType.UPDATE,
+            `users/${user.uid}/installmentPlans/${planId}`,
+          );
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          installmentPlans: (prev.installmentPlans ?? []).map((p) =>
+            p.id === planId ? { ...p, isActive: nextActive } : p,
+          ),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, commitLocal],
+  );
+
+  const deleteInstallmentPlan = useCallback(
+    async (planId: string): Promise<void> => {
+      const current = workspaceRef.current;
+      const target = (current.installmentPlans ?? []).find((p) => p.id === planId);
+      if (!target) return;
+      const auditLog = makeNextAuditLog(
+        current.auditLogs,
+        'DELETE_INSTALLMENT_PLAN',
+        'InstallmentPlan',
+        planId,
+        `Deleted installment plan "${target.itemName}" (${target.clientName}).`,
+      );
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'installmentPlans', planId));
+          await persistAuditLogFirestore(auditLog);
+        } catch (error) {
+          handleFirestoreError(
+            error,
+            OperationType.DELETE,
+            `users/${user.uid}/installmentPlans/${planId}`,
+          );
+        }
+      } else {
+        commitLocal((prev) => ({
+          ...prev,
+          installmentPlans: (prev.installmentPlans ?? []).filter((p) => p.id !== planId),
+          auditLogs: [...prev.auditLogs, auditLog],
+        }));
+      }
+    },
+    [user, makeNextAuditLog, persistAuditLogFirestore, commitLocal],
+  );
 
   // --- Cost Centers ---
   const addCostCenter = useCallback(
@@ -5460,6 +5892,10 @@ export function useLedgerStore() {
     deleteReceivable,
     syncReceivablesToLedger,
     restoreVoidedReceivablePayments,
+    addInstallmentPlan,
+    postInstallmentDueToReceivables,
+    toggleInstallmentPlanActive,
+    deleteInstallmentPlan,
     addCostCenter,
     updateCostCenter,
     toggleCostCenterActive,

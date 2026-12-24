@@ -52,5 +52,6 @@ export function createFreshWorkspace(ownerId = 'local-workspace'): WorkspaceStat
     payables: [],
     contacts: [],
     entryTemplates: [],
+    installmentPlans: [],
   };
 }

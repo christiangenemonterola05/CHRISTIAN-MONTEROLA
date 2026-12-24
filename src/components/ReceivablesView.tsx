@@ -30,11 +30,13 @@ import {
   getReceivableMonthKey,
 } from '../accounting/receivableMonthly';
 import { buildOverdueReminderMessage } from '../accounting/smartFeatures';
+import { InstallmentsSection } from './InstallmentsSection';
 import { MonthlyDeficitsSection } from './MonthlyDeficitsSection';
 import type {
   Account,
   ContactItem,
   CurrencyCode,
+  InstallmentPlan,
   JournalEntry,
   ReceivableActivityKind,
   ReceivableItem,
@@ -81,6 +83,24 @@ interface ReceivablesViewProps {
     diffCents: number,
   ) => Promise<StoreActionResult>;
   onRestoreVoidedPayments?: () => Promise<StoreActionResult>;
+  installmentPlans?: InstallmentPlan[];
+  onAddInstallmentPlan?: (input: {
+    clientName: string;
+    itemName: string;
+    startMonth: string;
+    totalMonths: number;
+    monthlyAmountCents: number;
+    monthsPaidBeforeStart: number;
+    dueDay: number;
+    notes?: string;
+  }) => Promise<StoreActionResult>;
+  onPostInstallmentDue?: (
+    planId: string,
+    period: string,
+    alsoPostEntry: boolean,
+  ) => Promise<StoreActionResult>;
+  onToggleInstallmentActive?: (planId: string) => Promise<void>;
+  onDeleteInstallmentPlan?: (planId: string) => Promise<void>;
 }
 
 type StatusFilter = 'all' | 'open' | 'paid' | 'overdue';
@@ -101,6 +121,11 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   onDeleteReceivable,
   onSyncReceivablesToLedger,
   onRestoreVoidedPayments,
+  installmentPlans = [],
+  onAddInstallmentPlan,
+  onPostInstallmentDue,
+  onToggleInstallmentActive,
+  onDeleteInstallmentPlan,
 }) => {
   const todayStr = getDefaultDateForPeriod(activePeriod);
   const realTodayStr = useMemo(() => {
@@ -239,7 +264,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   };
 
   // Sub-tabs & Filters
-  const [recordsTab, setRecordsTab] = useState<'balances' | 'monthly' | 'history'>('balances');
+  const [recordsTab, setRecordsTab] = useState<'balances' | 'monthly' | 'installments' | 'history'>('balances');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [historyKindFilter, setHistoryKindFilter] = useState<HistoryKindFilter>('all');
@@ -1031,11 +1056,11 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
           {/* Receivables Records OR Payment & Loan History */}
           <div className="bg-[#11161F] border border-[#1E2736] rounded-lg p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2736] pb-3">
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1">
                 <button
                   type="button"
                   onClick={() => setRecordsTab('balances')}
-                  className={`px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                  className={`px-2 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
                     recordsTab === 'balances'
                       ? 'bg-[#161F2D] border-[#2C3A52] text-emerald-400'
                       : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
@@ -1046,7 +1071,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setRecordsTab('monthly')}
-                  className={`px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                  className={`px-2 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
                     recordsTab === 'monthly'
                       ? 'bg-[#161F2D] border-[#2C3A52] text-emerald-400'
                       : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
@@ -1054,10 +1079,23 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                 >
                   Monthly Deficits ({filteredMonthlyRows.length})
                 </button>
+                {onAddInstallmentPlan && onPostInstallmentDue && onToggleInstallmentActive && onDeleteInstallmentPlan && (
+                  <button
+                    type="button"
+                    onClick={() => setRecordsTab('installments')}
+                    className={`px-2 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                      recordsTab === 'installments'
+                        ? 'bg-[#161F2D] border-[#2C3A52] text-emerald-400'
+                        : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
+                    }`}
+                  >
+                    Installments ({installmentPlans.length})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setRecordsTab('history')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
                     recordsTab === 'history'
                       ? 'bg-[#161F2D] border-[#2C3A52] text-emerald-400'
                       : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
@@ -1077,7 +1115,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Search..."
-                    className="pl-8 pr-3 py-1.5 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500 w-40"
+                    className="pl-8 pr-3 py-1.5 text-xs bg-[#0A0E14] border border-[#242E3F] rounded text-[#E6EDF3] focus:outline-none focus:border-emerald-500 w-36"
                   />
                 </div>
 
@@ -1136,7 +1174,27 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
               </div>
             )}
 
-            {recordsTab === 'monthly' ? (
+            {recordsTab === 'installments' &&
+            onAddInstallmentPlan &&
+            onPostInstallmentDue &&
+            onToggleInstallmentActive &&
+            onDeleteInstallmentPlan ? (
+              <InstallmentsSection
+                currency={currency}
+                activePeriod={activePeriod}
+                plans={installmentPlans}
+                receivables={receivables}
+                selectedClientKey={selectedClientKey}
+                selectedClientName={selectedClientDisplayName}
+                clientSuggestions={clientSuggestions}
+                searchQuery={searchQuery}
+                onAddPlan={onAddInstallmentPlan}
+                onPostDue={onPostInstallmentDue}
+                onToggleActive={onToggleInstallmentActive}
+                onDeletePlan={onDeleteInstallmentPlan}
+                onFeedback={setFeedback}
+              />
+            ) : recordsTab === 'monthly' ? (
               <MonthlyDeficitsSection
                 rows={filteredMonthlyRows}
                 currency={currency}

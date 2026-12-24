@@ -14,6 +14,7 @@ export interface LocalSyncSummary {
   payableCount: number;
   contactCount: number;
   entryTemplateCount: number;
+  installmentPlanCount: number;
   customAccountCount: number;
   totalCount: number;
 }
@@ -50,6 +51,7 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
   const payableCount = (local.payables ?? []).length;
   const contactCount = (local.contacts ?? []).length;
   const entryTemplateCount = (local.entryTemplates ?? []).length;
+  const installmentPlanCount = (local.installmentPlans ?? []).length;
 
   const totalCount =
     entryCount +
@@ -64,6 +66,7 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
     payableCount +
     contactCount +
     entryTemplateCount +
+    installmentPlanCount +
     customAccountCount;
 
   return {
@@ -79,6 +82,7 @@ export function summarizeUnsyncedLocalData(local: WorkspaceState): LocalSyncSumm
     payableCount,
     contactCount,
     entryTemplateCount,
+    installmentPlanCount,
     customAccountCount,
     totalCount,
   };
@@ -129,6 +133,7 @@ export function buildWorkspaceBackupPayload(workspace: WorkspaceState): Workspac
       payables: workspace.payables ?? [],
       contacts: workspace.contacts ?? [],
       entryTemplates: workspace.entryTemplates ?? [],
+      installmentPlans: workspace.installmentPlans ?? [],
     },
   };
 }
@@ -242,6 +247,12 @@ export function parseWorkspaceBackupJson(
       entryTemplates: Array.isArray(candidate.entryTemplates)
         ? (candidate.entryTemplates as NonNullable<WorkspaceState['entryTemplates']>).map((t) => ({
             ...t,
+            ownerId,
+          }))
+        : [],
+      installmentPlans: Array.isArray(candidate.installmentPlans)
+        ? (candidate.installmentPlans as NonNullable<WorkspaceState['installmentPlans']>).map((p) => ({
+            ...p,
             ownerId,
           }))
         : [],

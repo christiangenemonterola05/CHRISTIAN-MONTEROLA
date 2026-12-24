@@ -215,6 +215,23 @@ export interface ReceivableActivityRow {
   amountCents: number;
 }
 
+export interface InstallmentPlan {
+  id: string;
+  ownerId: string;
+  clientName: string;
+  itemName: string;
+  startMonth: string; // YYYY-MM
+  totalMonths: number; // 1..120
+  monthlyAmountCents: number;
+  monthsPaidBeforeStart: number; // 0..totalMonths (prior months already paid before tracking in GitBooks)
+  dueDay: number; // 1..31
+  lastPostedPeriod: string; // '' or YYYY-MM
+  notes: string;
+  isActive: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 // Feature 1: Cost Centers
 export type CostCenterKind = 'branch' | 'department' | 'project' | 'other';
 
@@ -477,4 +494,5 @@ export interface WorkspaceState {
   payables?: PayableItem[];
   contacts?: ContactItem[];
   entryTemplates?: EntryTemplate[];
+  installmentPlans?: InstallmentPlan[];
 }
